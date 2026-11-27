@@ -21392,6 +21392,16 @@ func InitOpensearchIndexes() {
 		return
 	}
 
+	// PROCYDE: index layout, settings, migrations and retention are handled
+	// by package osindex (see opensearch_index_management.go) and switched by
+	// SHUFFLE_OPENSEARCH_INDEX_MANAGEMENT. SHUFFLE_SKIP_OPENSEARCH_INDEX_INIT
+	// keeps its upstream meaning only for the code below, so an earlier
+	// version can run with it during a rollout without disabling osindex.
+	manageOpensearchIndexes()
+	if true {
+		return
+	}
+
 	if os.Getenv("SHUFFLE_SKIP_OPENSEARCH_INDEX_INIT") == "true" {
 		return
 	}
