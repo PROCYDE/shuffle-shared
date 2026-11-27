@@ -33,14 +33,14 @@ func presenceColor(userID string) string {
 	return streamPresenceColors[hash%len(streamPresenceColors)]
 }
 
-var streamPresenceTTL      int32 = 5 	 // 5 Mins
-var streamPresenceStaleMs  int64 = 30000 // 30s — user removed from presence after this idle time
-var streamOpTTLMinutes     int32 = 30
-var streamSeqTTLMinutes    int32 = 60
+var streamPresenceTTL int32 = 5         // 5 Mins
+var streamPresenceStaleMs int64 = 30000 // 30s — user removed from presence after this idle time
+var streamOpTTLMinutes int32 = 30
+var streamSeqTTLMinutes int32 = 60
 var streamAuthCtxTTLMinutes int32 = 5
-var streamMaxCatchup       int64 = 100
-var streamMissRetries            = 30
-var streamSelfCloseAfter         = 55 * time.Second
+var streamMaxCatchup int64 = 100
+var streamMissRetries = 30
+var streamSelfCloseAfter = 55 * time.Second
 
 // Set SHUFFLE_STREAM_REGION_REDIRECT=1 locally to disable region redirects.
 var streamAllowRegionRedirect = os.Getenv("SHUFFLE_STREAM_REGION_REDIRECT") == ""
@@ -125,40 +125,40 @@ func (n *streamNotifier) publish(workflowID string) {
 func streamCacheIncrement(key string, ttlMinutes int32) (int64, error) {
 	if len(memcached) > 0 && mc != nil {
 		newVal, err := mc.Increment(key, 1)
-		
+
 		if err == gomemcache.ErrCacheMiss {
-			addErr := mc.Add(&gomemcache.Item{
+			added, addErr := mc.Add(&gomemcache.Item{
 				Key:        key,
 				Value:      []byte("1"),
 				Expiration: ttlMinutes * 60,
 			})
-			if addErr == nil {
+			if addErr == nil && added {
 				return 1, nil
 			}
 			newVal, err = mc.Increment(key, 1)
 		}
-		
+
 		if err == nil {
 			mc.Touch(key, ttlMinutes*60)
 			return int64(newVal), nil
 		}
-		
+
 		log.Printf("[WARNING] Memcached increment failed for %s, using in-process", key)
 	}
-	
+
 	streamSeqMu.Lock()
 	defer streamSeqMu.Unlock()
-	
+
 	var cur int64
 	if v, found := requestCache.Get(key); found {
 		if parsed, ok := v.(int64); ok {
 			cur = parsed
 		}
 	}
-	
+
 	cur++
 	requestCache.Set(key, cur, time.Duration(ttlMinutes)*time.Minute)
-	
+
 	return cur, nil
 }
 
@@ -175,16 +175,16 @@ func streamCacheGetPresence(ctx context.Context, key string) ([]byte, uint64, er
 			return item.Value, item.CasID, nil
 		}
 	}
-	
+
 	cached, err := GetCache(ctx, key)
 	if err != nil {
 		return nil, 0, err
 	}
-	
+
 	if raw, ok := cached.([]uint8); ok {
 		return raw, 0, nil
 	}
-	
+
 	return nil, 0, fmt.Errorf("unexpected cache type")
 }
 
@@ -206,21 +206,20 @@ func streamCacheSetPresence(ctx context.Context, key string, data []byte, ttlMin
 		}
 		log.Printf("[WARNING] Memcached CAS failed for %s, using regular set", key)
 	}
-	
+
 	if len(memcached) > 0 && mc != nil && casID == 0 {
-		addErr := mc.Add(&gomemcache.Item{
+		added, addErr := mc.Add(&gomemcache.Item{
 			Key:        key,
 			Value:      data,
 			Expiration: ttlMinutes * 60,
 		})
-		if addErr == nil {
+		if addErr == nil && added {
 			return nil
 		}
 	}
-	
+
 	return SetCache(ctx, key, data, ttlMinutes)
 }
-
 
 func streamSeqKey(id string) string {
 	return fmt.Sprintf("%s_stream_seq", id)
@@ -425,7 +424,6 @@ func getStreamWorkflowAuth(ctx context.Context, workflowID string) (streamWorkfl
 	// Multiplayer is enabled for everyone by default.
 	auth.MultiplayerActive = true
 
-
 	authBytes, marshalErr := json.Marshal(auth)
 	if marshalErr == nil {
 		setErr := SetCache(ctx, key, authBytes, streamAuthCtxTTLMinutes)
@@ -601,7 +599,7 @@ func HandleStreamWorkflowUpdate(resp http.ResponseWriter, request *http.Request)
 	// Limit request body size to prevent memory exhaustion
 	const maxBodySize = 10 * 1024 * 1024 // 10MB limit
 	request.Body = http.MaxBytesReader(resp, request.Body, maxBodySize)
-	
+
 	body, err := io.ReadAll(request.Body)
 	if err != nil {
 		if err.Error() == "http: request body too large" {
@@ -864,7 +862,7 @@ func HandleStreamWorkflow(resp http.ResponseWriter, request *http.Request) {
 			if start < 1 {
 				start = 1
 			}
-			
+
 			for seq := start; seq <= currentSeq; seq++ {
 				op, ok := getStreamOp(ctx, workflowID, seq)
 				if !ok {
@@ -874,7 +872,7 @@ func HandleStreamWorkflow(resp http.ResponseWriter, request *http.Request) {
 					continue
 				}
 				// System ops (e.g. rewind) are live-only signals — replaying one on
-				// catch-up would make the reconnecting client rewind again in a loop.	
+				// catch-up would make the reconnecting client rewind again in a loop.
 				if op.Item == "system" {
 					continue
 				}
@@ -1231,7 +1229,7 @@ func HandleStreamWorkflowRevert(resp http.ResponseWriter, request *http.Request)
 		if username == "" {
 			username = user.Id
 		}
-		
+
 		rewindOp := StreamWorkflowOperation{
 			Item:      "system",
 			Type:      "rewind",
@@ -1240,7 +1238,7 @@ func HandleStreamWorkflowRevert(resp http.ResponseWriter, request *http.Request)
 			UserID:    user.Id,
 			Username:  username,
 		}
-		
+
 		if rewindBytes, marshalErr := json.Marshal(rewindOp); marshalErr == nil {
 			if cacheErr := SetCache(ctx, streamOpKey(workflowID, rewindSeq), rewindBytes, streamOpTTLMinutes); cacheErr != nil {
 				// log.Printf("[WARNING] stream revert: failed storing rewind op for %s: %s", workflowID, cacheErr)

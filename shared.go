@@ -70,6 +70,7 @@ import (
 	"github.com/bradfitz/slice"
 	uuid "github.com/satori/go.uuid"
 	"github.com/sendgrid/sendgrid-go"
+	"github.com/shuffle/opensearch-go/v4/opensearchapi"
 	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/frikky/kin-openapi/openapi2"
@@ -3316,6 +3317,7 @@ func RerunExecution(ctx context.Context, environment string, workflow Workflow) 
 			err = SetWorkflowQueue(ctx, executionRequest, environment)
 			if err != nil {
 				log.Printf("[ERROR] Failed re-adding execution to db: %s", err)
+				continue
 			}
 		} else {
 			//log.Printf("[DEBUG] Rerunning executions is not available in cloud yet.")
@@ -3364,6 +3366,13 @@ func RerunExecution(ctx context.Context, environment string, workflow Workflow) 
 			}
 
 			log.Printf("[DEBUG] Rerun response: %s", string(body))
+			var acknowledgement struct {
+				Success bool `json:"success"`
+			}
+			if newresp.StatusCode != http.StatusOK || json.Unmarshal(body, &acknowledgement) != nil || !acknowledgement.Success {
+				log.Printf("[WARNING] Backend did not accept rerun of execution %s", execution.ExecutionId)
+				continue
+			}
 		}
 
 		cnt += 1
@@ -3473,6 +3482,15 @@ func CleanupExecutions(ctx context.Context, environment string, workflow Workflo
 		//log.Printf("BODY (%d): %s", newresp.StatusCode, string(body))
 
 		if newresp.StatusCode != 200 {
+			var result struct {
+				AlreadyTerminal bool   `json:"already_terminal"`
+				Status          string `json:"status"`
+			}
+			if newresp.StatusCode == http.StatusConflict && json.Unmarshal(body, &result) == nil && result.AlreadyTerminal &&
+				(result.Status == "FINISHED" || result.Status == "ABORTED" || result.Status == "FAILURE") {
+				log.Printf("[DEBUG][%s] Auto-abort skipped: execution is already %s", execution.ExecutionId, result.Status)
+				continue
+			}
 			log.Printf("[ERROR] Bad statuscode in auto-abort: %d, %s", newresp.StatusCode, string(body))
 			continue
 		}
@@ -8433,8 +8451,34 @@ func SetNewWorkflow(resp http.ResponseWriter, request *http.Request) {
 	resp.Write(workflowjson)
 }
 
+func mapParentBranchToChildTriggers(branch Branch, childTriggers []Trigger) Branch {
+	for _, trigger := range childTriggers {
+		if len(trigger.ReplacementForTrigger) == 0 {
+			continue
+		}
+
+		if trigger.ReplacementForTrigger == branch.SourceID {
+			branch.SourceID = trigger.ID
+		}
+
+		if trigger.ReplacementForTrigger == branch.DestinationID {
+			branch.DestinationID = trigger.ID
+		}
+	}
+
+	return branch
+}
+
 func hasBranchChanged(newBranch Branch, oldBranch Branch) (string, bool) {
 	// Check if there is a difference in parameters, and what they are
+	if newBranch.SourceID != oldBranch.SourceID {
+		return "source_id", true
+	}
+
+	if newBranch.DestinationID != oldBranch.DestinationID {
+		return "destination_id", true
+	}
+
 	if newBranch.Label != oldBranch.Label {
 		return "label", true
 	}
@@ -9283,6 +9327,8 @@ func diffWorkflows(oldWorkflow Workflow, parentWorkflow Workflow, update bool) {
 			continue
 		}
 
+		newBranch = mapParentBranchToChildTriggers(newBranch, oldWorkflow.Triggers)
+
 		// Verifies a ton of stuff about branches to ensure they are
 		// kept synced, even with e.g. ACTION/TRIGGER ID changes
 		for oldBranchIndex, oldBranch := range oldWorkflow.Branches {
@@ -9356,7 +9402,7 @@ func diffWorkflows(oldWorkflow Workflow, parentWorkflow Workflow, update bool) {
 					// Check triggers if it exists, as actions should not be changing ID
 					for _, trigger := range oldWorkflow.Triggers {
 						if trigger.ID == newSource {
-							foundSource = true
+							foundDestination = true
 							oldWorkflow.Branches[oldBranchIndex].DestinationID = newSource
 							break
 						}
@@ -10150,15 +10196,7 @@ func diffWorkflows(oldWorkflow Workflow, parentWorkflow Workflow, update bool) {
 					continue
 				}
 
-				// if a new branch is added to add a trigger,
-				// make sure it has the new trigger ID
-				for _, trigger := range childWorkflow.Triggers {
-					if trigger.ReplacementForTrigger == branch.SourceID {
-						branch.SourceID = trigger.ID
-					} else if trigger.ReplacementForTrigger == branch.DestinationID {
-						branch.DestinationID = trigger.ID
-					}
-				}
+				branch = mapParentBranchToChildTriggers(branch, childWorkflow.Triggers)
 
 				branches = append(branches, branch)
 			}
@@ -10183,6 +10221,7 @@ func diffWorkflows(oldWorkflow Workflow, parentWorkflow Workflow, update bool) {
 
 		if len(updatedBranches) > 0 {
 			for _, action := range updatedBranches {
+				action = mapParentBranchToChildTriggers(action, childWorkflow.Triggers)
 				for index, childAction := range childWorkflow.Branches {
 					if childAction.ID != action.ID {
 						continue
@@ -10350,9 +10389,9 @@ func diffWorkflows(oldWorkflow Workflow, parentWorkflow Workflow, update bool) {
 			SetGitWorkflow(ctx, childWorkflow, &passedOrg)
 		}
 
-		go DeleteCache(ctx, fmt.Sprintf("workflow_%s_childworkflows", oldWorkflow.ID))
-		go DeleteCache(ctx, fmt.Sprintf("workflow_%s_childworkflows", childWorkflow.ID))
-		go DeleteCache(ctx, fmt.Sprintf("workflow_%s_childworkflows", parentWorkflow.ID))
+		DeleteCache(ctx, fmt.Sprintf("workflow_%s_childworkflows", oldWorkflow.ID))
+		DeleteCache(ctx, fmt.Sprintf("workflow_%s_childworkflows", childWorkflow.ID))
+		DeleteCache(ctx, fmt.Sprintf("workflow_%s_childworkflows", parentWorkflow.ID))
 	}
 }
 
@@ -12705,7 +12744,7 @@ func GenerateWorkflowFromParent(ctx context.Context, workflow Workflow, parentOr
 		log.Printf("[ERROR] Failed getting workflows for suborg %s: %s", subOrgId, err)
 	} else {
 		for _, foundWorkflow := range childOrgWorkflows {
-			if foundWorkflow.Name == workflow.Name {
+			if foundWorkflow.Name == workflow.Name && foundWorkflow.ParentWorkflowId == workflow.ID {
 				log.Printf("[ERROR] Found a workflow with the same ID (%s) in suborg %s (%s).", foundWorkflow.ID, subOrgId, foundWorkflow.Name)
 				return &foundWorkflow, nil
 			}
@@ -12766,7 +12805,15 @@ func GenerateWorkflowFromParent(ctx context.Context, workflow Workflow, parentOr
 		}
 	}
 
-	newWf := workflow
+	// Child trigger, branch and auth rewrites must not mutate the parent's slices.
+	encodedWorkflow, err := json.Marshal(workflow)
+	if err != nil {
+		return nil, err
+	}
+	newWf := Workflow{}
+	if err := json.Unmarshal(encodedWorkflow, &newWf); err != nil {
+		return nil, err
+	}
 	newWf.ID = newId
 
 	newWf.SuborgDistribution = []string{}
@@ -16709,6 +16756,11 @@ func AbortExecution(resp http.ResponseWriter, request *http.Request) {
 			resp.Write([]byte(`{"success": false}`))
 			return
 		}
+		if user.Role == "org-reader" {
+			resp.WriteHeader(http.StatusForbidden)
+			resp.Write([]byte(`{"success": false, "reason": "Read only user"}`))
+			return
+		}
 
 		if user.Id != workflowExecution.Workflow.Owner {
 			if workflowExecution.Workflow.OrgId == user.ActiveOrg.Id && user.Role == "admin" {
@@ -16724,19 +16776,46 @@ func AbortExecution(resp http.ResponseWriter, request *http.Request) {
 		//log.Printf("[INFO] API key to abort/finish execution %s is correct.", executionId)
 	}
 
+	if len(memcached) > 0 {
+		claimKey := fmt.Sprintf("workflowexecution_%s_update", executionId)
+		claimed := false
+		for attempt := 0; attempt < 300; attempt++ {
+			if err := ctx.Err(); err != nil {
+				resp.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			claimed, err = ClaimCacheKey(claimKey, 120)
+			if err != nil || claimed {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err != nil || !claimed {
+			resp.WriteHeader(http.StatusServiceUnavailable)
+			resp.Write([]byte(`{"success": false, "reason": "Execution update is busy. Retry the abort."}`))
+			return
+		}
+		defer DeleteCache(ctx, claimKey)
+		workflowExecution, err = GetWorkflowExecution(ctx, executionId)
+		if err != nil {
+			resp.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+	}
+
 	if workflowExecution.Status == "ABORTED" || workflowExecution.Status == "FAILURE" || workflowExecution.Status == "FINISHED" {
 		//err = SetWorkflowExecution(ctx, *workflowExecution, true)
 		//if err != nil {
 		//}
-		log.Printf("[INFO] Stopped execution of %s with status %s", executionId, workflowExecution.Status)
+		log.Printf("[DEBUG] Execution %s is already %s; abort skipped", executionId, workflowExecution.Status)
 		if len(workflowExecution.ExecutionParent) > 0 {
 		}
 
 		//ExecutionSource    string         `json:"execution_source" datastore:"execution_source"`
 		//ExecutionParent    string         `json:"execution_parent" datastore:"execution_parent"`
 
-		resp.WriteHeader(401)
-		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "Status for %s is %s, which can't be aborted."}`, executionId, workflowExecution.Status)))
+		resp.WriteHeader(http.StatusConflict)
+		resp.Write([]byte(fmt.Sprintf(`{"success": false, "already_terminal": true, "status": "%s", "reason": "Status for %s is %s, which can't be aborted."}`, workflowExecution.Status, executionId, workflowExecution.Status)))
 		return
 	}
 
@@ -16750,9 +16829,10 @@ func AbortExecution(resp http.ResponseWriter, request *http.Request) {
 	newResults := []ActionResult{}
 	// type ActionResult struct {
 	for _, result := range workflowExecution.Results {
-		if result.Status == "EXECUTING" {
+		if result.Status == "EXECUTING" || result.Status == "WAITING" {
 			result.Status = "ABORTED"
 			result.Result = "Aborted because of error in another node (1)"
+			result.CompletedAt = workflowExecution.CompletedAt
 		}
 
 		if len(result.Result) > 0 && result.Status == "SUCCESS" {
@@ -16894,15 +16974,16 @@ func AbortExecution(resp http.ResponseWriter, request *http.Request) {
 		}
 	}
 
-	// This is the same as aborted
-	IncrementCache(ctx, workflowExecution.ExecutionOrg, "workflow_executions_failed")
 	err = SetWorkflowExecution(ctx, *workflowExecution, true)
 	if err != nil {
+		// The cache is written before the database; a failed write must remain retryable.
+		DeleteCache(ctx, fmt.Sprintf("workflowexecution_%s", executionId))
 		log.Printf("[WARNING] Error saving workflow execution for updates when aborting (2) %s: %s", topic, err)
 		resp.WriteHeader(401)
 		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "Failed setting workflowexecution status to abort"}`)))
 		return
 	} else {
+		IncrementCache(ctx, workflowExecution.ExecutionOrg, "workflow_executions_failed")
 		log.Printf("[INFO][%s] Set workflowexecution to aborted.", workflowExecution.ExecutionId)
 	}
 
@@ -19227,6 +19308,10 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 		resultUrl,
 		bytes.NewBuffer([]byte(data)),
 	)
+	if err != nil {
+		return err
+	}
+	req = req.WithContext(ctx)
 
 	newresp, err := topClient.Do(req)
 	if err != nil {
@@ -19251,6 +19336,12 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 		log.Printf("[ERROR] Failed newexecutuion parent unmarshal: %s", err)
 		return err
 	}
+	if newExecution.ExecutionId != executionParent || newExecution.Authorization != parentAuth {
+		return errors.New("parent callback lookup returned a different execution or authorization")
+	}
+	if newExecution.Status == "FINISHED" || newExecution.Status == "FAILURE" || newExecution.Status == "ABORTED" {
+		return nil
+	}
 
 	foundResult := ActionResult{}
 	for _, result := range newExecution.Results {
@@ -19272,6 +19363,10 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 		}
 
 		selectedTrigger = trigger
+		if foundResult.Action.AppName == "" {
+			foundResult.Action = Action{ID: trigger.ID, AppName: "shuffle-subflow", AppVersion: "1.1.0", Name: "run_subflow",
+				Label: trigger.Label, Environment: trigger.Environment, Parameters: trigger.Parameters}
+		}
 		for _, param := range trigger.Parameters {
 			if param.Name == "argument" && isLoop(param.Value) {
 				// Check if the .# exists, without .#0 or .#1 for digits
@@ -19349,12 +19444,10 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 		// Saved for each subflow ID -> parentNode
 		subflowResultCacheId := fmt.Sprintf("%s_%s_subflowresult", subflowExecutionId, parentNode)
 
-		if len(returnValue) > 0 {
-			err = SetCache(ctx, subflowResultCacheId, []byte(returnValue), 61)
-			if err != nil {
-				log.Printf("[ERROR] Failed setting subflow loop cache result for action in parsed exec results %s: %s", subflowResultCacheId, err)
-				return err
-			}
+		err = SetCache(ctx, subflowResultCacheId, []byte(returnValue), 61)
+		if err != nil {
+			log.Printf("[ERROR] Failed setting subflow loop cache result for action in parsed exec results %s: %s", subflowResultCacheId, err)
+			return err
 		}
 
 		// Every time we get here, we need to both SET the value in cache AND look for other values in cache to make sure the list is good.
@@ -19398,10 +19491,8 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 					//log.Printf("[DEBUG] Set the result for the node! Run update with %s", res)
 					finishedSubflows += 1
 				} else {
-					res.ResultSet = true
-
 					// Overutilization of cache :>
-					if !res.ResultSet || len(res.Result) == 0 {
+					if !res.ResultSet {
 						subflowResultCacheId = fmt.Sprintf("%s_%s_subflowresult", res.ExecutionId, parentNode)
 
 						cache, err := GetCache(ctx, subflowResultCacheId)
@@ -19508,7 +19599,7 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 
 			actionValue := SubflowData{
 				Success:       true,
-				ExecutionId:   "",
+				ExecutionId:   subflowExecutionId,
 				Authorization: "",
 				Result:        returnValue,
 			}
@@ -19536,7 +19627,9 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 
 			// Keep the original info
 			// Where is it kept? :thinking:
+			actionValue.ExecutionId = subflowExecutionId
 			actionValue.Result = returnValue
+			actionValue.ResultSet = true
 			parsedActionValue, err := json.Marshal(actionValue)
 			if err != nil {
 				log.Printf("[ERROR] Failed updating resultData (1): %s", err)
@@ -19585,9 +19678,7 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 				foundResult.ExecutionId = executionParent
 				foundResult.Result = string(parsedActionValue)
 
-				if foundResult.Status == "" {
-					foundResult.Status = "SUCCESS"
-				}
+				foundResult.Status = "SUCCESS"
 
 				resultData, err = json.Marshal(foundResult)
 				if err != nil {
@@ -19644,22 +19735,39 @@ func updateExecutionParent(ctx context.Context, executionParent, returnValue, pa
 			return err
 		}
 
-		newresp, err := topClient.Do(req)
-		if err != nil {
-			log.Printf("[ERROR] Error running subflow (%s) request: %s", subflowExecutionId, err)
-			return err
-		}
-
-		defer newresp.Body.Close()
-		if newresp.StatusCode != 200 {
-			body, err := ioutil.ReadAll(newresp.Body)
-			if err != nil {
-				log.Printf("[INFO][%s] Failed reading body after subflow request: %s", subflowExecutionId, err)
+		req.Header.Set("Content-Type", "application/json")
+		var deliveryErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			if err := ctx.Err(); err != nil {
 				return err
+			}
+			attemptReq := req.Clone(ctx)
+			attemptReq.Body, err = req.GetBody()
+			if err != nil {
+				return err
+			}
+			response, err := topClient.Do(attemptReq)
+			if err != nil {
+				deliveryErr = err
 			} else {
-				log.Printf("[ERROR][%s] Failed forwarding subflow request of length %d\n: %s", subflowExecutionId, len(resultData), string(body))
+				var acknowledgement struct {
+					Success bool `json:"success"`
+				}
+				decodeErr := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&acknowledgement)
+				response.Body.Close()
+				if response.StatusCode == http.StatusOK && decodeErr == nil && acknowledgement.Success {
+					return nil
+				}
+				deliveryErr = fmt.Errorf("parent callback was not accepted (HTTP %d)", response.StatusCode)
+				if response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != http.StatusTooManyRequests {
+					return deliveryErr
+				}
+			}
+			if attempt < 4 {
+				time.Sleep(time.Duration(1<<attempt) * 100 * time.Millisecond)
 			}
 		}
+		return deliveryErr
 	} else {
 		log.Printf("[INFO][%s] NOT sending request to parent %s because data len is %d and sendRequest is %t", subflowExecutionId, executionParent, len(resultData), sendRequest)
 
@@ -20686,6 +20794,10 @@ func handleAgentDecisionStreamResult(workflowExecution WorkflowExecution, action
 
 // Updateparam is a check to see if the execution should be continuously validated
 func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecution, actionResult ActionResult, updateParam bool, retries int64) (*WorkflowExecution, bool, error) {
+	// A delayed callback must not replace results of a completed run.
+	if workflowExecution.Status == "FINISHED" {
+		return &workflowExecution, false, nil
+	}
 	var err error
 	if actionResult.Action.ID == "" && actionResult.Action.Name == "" {
 		// Can we find it based on label?
@@ -20693,6 +20805,57 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 		//log.Printf("\n\n[ERROR][%s] Failed handling EMPTY action %#v (ParsedExecutionResult). Usually ONLY happens during worker run that sets everything?\n\n", workflowExecution.ExecutionId, actionResult)
 
 		return &workflowExecution, true, nil
+	}
+	// A completed app call can still have failed to start the child workflow.
+	if actionResult.Action.AppName == "shuffle-subflow" && actionResult.Action.Name != "run_userinput" && actionResult.Status == "SUCCESS" && strings.HasPrefix(strings.TrimSpace(actionResult.Result), "{") {
+		if parsed, changed := parseSubflowResults(ctx, actionResult); changed && parsed.Status == "FAILURE" {
+			actionResult = parsed
+		}
+	}
+	// Child callbacks can arrive out of order; never erase a completed sibling.
+	if actionResult.Action.AppName == "shuffle-subflow" && (actionResult.Status == "WAITING" || actionResult.Status == "SUCCESS") {
+		var incoming []SubflowData
+		if json.Unmarshal([]byte(actionResult.Result), &incoming) == nil && len(incoming) > 0 {
+			positions := make(map[string]int, len(incoming))
+			for index, child := range incoming {
+				positions[child.ExecutionId] = index
+			}
+			for _, existing := range workflowExecution.Results {
+				if existing.Action.ID != actionResult.Action.ID {
+					continue
+				}
+				var previous []SubflowData
+				if json.Unmarshal([]byte(existing.Result), &previous) != nil {
+					break
+				}
+				for _, child := range previous {
+					if index, found := positions[child.ExecutionId]; found {
+						if child.ResultSet || child.Result != "" {
+							incoming[index] = child
+						}
+					} else {
+						positions[child.ExecutionId] = len(incoming)
+						incoming = append(incoming, child)
+					}
+				}
+				break
+			}
+			allFinished := true
+			for _, child := range incoming {
+				if !child.ResultSet && child.Result == "" {
+					allFinished = false
+					break
+				}
+			}
+			if allFinished {
+				actionResult.Status = "SUCCESS"
+			}
+			merged, err := json.Marshal(incoming)
+			if err != nil {
+				return &workflowExecution, false, err
+			}
+			actionResult.Result = string(merged)
+		}
 	}
 
 	// 1. CHECK cache if it happened in another?
@@ -20952,7 +21115,7 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 			// Should NOT run with all this if the action is SKIPPED
 			// Cache when SKIPPED - this is to handle the case where the subflow is skipped (condition) and the result is not set
 
-			if actionResult.Status == "SKIPPED" {
+			if actionResult.Status == "SKIPPED" || actionResult.Status == "FAILURE" || actionResult.Status == "ABORTED" {
 				setCache = true
 			} else {
 				for _, param := range actionResult.Action.Parameters {
@@ -21500,7 +21663,7 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 		workflowExecution.Results = newResults
 	}
 
-	if actionResult.Status == "SKIPPED" {
+	if actionResult.Status == "SKIPPED" && project.Environment == "cloud" {
 		//childNodes := FindChildNodes(workflowExecution, actionResult.Action.ID)
 
 		// See if it can even find it in here for skipped?
@@ -21755,7 +21918,8 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 				found = true
 				if item.Status == actionResult.Status {
 					isAgent := isAgentAction(item.Action)
-					if !isAgent {
+					partialSubflow := actionResult.Action.AppName == "shuffle-subflow" && actionResult.Status == "WAITING" && actionResult.Result != item.Result
+					if !isAgent && !partialSubflow {
 						skip = true
 					} else if len(actionResult.Result) == 0 || actionResult.Result == item.Result {
 						skip = true
@@ -21799,7 +21963,8 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 			if isAgent {
 				actionResult.Result = cleanAgentResultString(actionResult.Result)
 			}
-			if workflowExecution.Results[outerindex].Status != actionResult.Status || isAgent {
+			if workflowExecution.Results[outerindex].Status != actionResult.Status || isAgent ||
+				(actionResult.Action.AppName == "shuffle-subflow" && workflowExecution.Results[outerindex].Result != actionResult.Result) {
 				dbSave = true
 			}
 
@@ -21831,6 +21996,10 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 	} else {
 		log.Printf("[INFO][%s] Setting value of '%s' (INIT - %s) to %s (%d)", workflowExecution.ExecutionId, actionResult.Action.Label, actionResult.Action.ID, actionResult.Status, len(workflowExecution.Results))
 		workflowExecution.Results = append(workflowExecution.Results, actionResult)
+	}
+
+	if project.Environment != "cloud" && propagateSkippedResults(&workflowExecution) {
+		dbSave = true
 	}
 
 	// Auto fixing and ensuring the same isn't ran multiple times?
@@ -21879,8 +22048,10 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 				}
 			}
 
-			workflowExecution.Result = lastResult
-			workflowExecution.Status = "FINISHED"
+			if workflowExecution.Status != "FAILURE" && workflowExecution.Status != "ABORTED" {
+				workflowExecution.Result = lastResult
+				workflowExecution.Status = "FINISHED"
+			}
 			workflowExecution.CompletedAt = int64(time.Now().Unix())
 			if workflowExecution.LastNode == "" {
 				workflowExecution.LastNode = actionResult.Action.ID
@@ -21942,7 +22113,9 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 
 				} else
 			*/
-			if len(workflowExecution.ExecutionParent) > 0 && len(workflowExecution.ExecutionSourceAuth) > 0 && len(workflowExecution.ExecutionSourceNode) > 0 {
+			// On-prem callers persist and release the child's update lock before
+			// delivering this callback. Network retries must never hold that lock.
+			if project.Environment == "cloud" && len(workflowExecution.ExecutionParent) > 0 && len(workflowExecution.ExecutionSourceAuth) > 0 && len(workflowExecution.ExecutionSourceNode) > 0 {
 
 				// Check if source node has "Wait for Results" set to true
 
@@ -22024,13 +22197,16 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 			// it will be necessary to use later. E.g. for wait for results
 			// + subflow data
 			newCacheKey := fmt.Sprintf("%s_%s_sinkholed_result", workflowExecution.ExecutionId, actionResult.Action.ID)
-			go SetCache(ctx, newCacheKey, []byte(actionResult.Result), 35)
+			SetCache(ctx, newCacheKey, []byte(actionResult.Result), 35)
 
 			if jsonerr == nil && len(subflowData.Result) == 0 && !strings.Contains(actionResult.Result, "\"result\"") {
 				log.Printf("[INFO][%s] NO RESULT FOR SUBFLOW RESULT - SETTING TO EXECUTING. Results: %d. Trying to find subexec in cache onprem", workflowExecution.ExecutionId, len(workflowExecution.Results))
 
-				// Finding the result, and removing it if it exists. "Sinkholing"
+				// Keep the child reference so a replacement worker can collect the
+				// existing child's result instead of starting that child again.
 				workflowExecution.Status = "EXECUTING"
+				actionResult.Status = "WAITING"
+				actionResult.CompletedAt = 0
 				newResults := []ActionResult{}
 				for _, result := range workflowExecution.Results {
 					if result.Action.ID == actionResult.Action.ID {
@@ -22040,10 +22216,17 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 					newResults = append(newResults, result)
 				}
 
-				workflowExecution.Results = newResults
+				workflowExecution.Results = append(newResults, actionResult)
+				resultData, err := json.Marshal(actionResult)
+				if err != nil {
+					return &workflowExecution, true, err
+				}
+				if err := SetCache(ctx, fmt.Sprintf("%s_%s_result", workflowExecution.ExecutionId, actionResult.Action.ID), resultData, 35); err != nil {
+					return &workflowExecution, true, err
+				}
 
 				// Returning as we are waiting for the subflow to finish
-				return &workflowExecution, dbSave, nil
+				return &workflowExecution, true, nil
 
 			} else {
 				var subflowDataList []SubflowData
@@ -25460,6 +25643,12 @@ func md5sum(data []byte) string {
 // Checks if data is sent from Worker >0.8.51, which sends a full execution
 // instead of individial results
 func ValidateNewWorkerExecution(ctx context.Context, body []byte, shouldReset bool) error {
+	claimKey := ""
+	defer func() {
+		if claimKey != "" {
+			DeleteCache(ctx, claimKey)
+		}
+	}()
 	var execution WorkflowExecution
 	err := json.Unmarshal(body, &execution)
 	if err != nil {
@@ -25490,38 +25679,73 @@ func ValidateNewWorkerExecution(ctx context.Context, body []byte, shouldReset bo
 	if baseExecution.Authorization != execution.Authorization {
 		return errors.New("Bad authorization when validating execution")
 	}
-
-	// used to validate if it's actually the right marshal
+	// Normal action callbacks are not full snapshots and use the caller's transaction.
 	if len(baseExecution.Workflow.Actions) != len(execution.Workflow.Actions) {
 		return errors.New(fmt.Sprintf("Bad length of actions (probably normal app): %d", len(execution.Workflow.Actions)))
 	}
-
 	if len(baseExecution.Workflow.Triggers) != len(execution.Workflow.Triggers) {
 		return errors.New(fmt.Sprintf("Bad length of trigger: %d (probably normal app)", len(execution.Workflow.Triggers)))
+	}
+	if len(memcached) > 0 {
+		newClaimKey := fmt.Sprintf("workflowexecution_%s_update", execution.ExecutionId)
+		claimed := false
+		for attempt := 0; attempt < 300; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			claimed, err = ClaimCacheKey(newClaimKey, 120)
+			if err != nil || claimed {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err != nil || !claimed {
+			return fmt.Errorf("execution snapshot update is busy: %v", err)
+		}
+		claimKey = newClaimKey
+		baseExecution, err = GetWorkflowExecution(ctx, execution.ExecutionId)
+		if err != nil {
+			return err
+		}
+		if baseExecution.Authorization != execution.Authorization {
+			return errors.New("Bad authorization when validating execution")
+		}
 	}
 
 	if baseExecution.Status == "FINISHED" || baseExecution.Status == "ABORTED" || baseExecution.Status == "FAILURE" {
 		log.Printf("[INFO][%s] Execution is already finished, not overriding", execution.ExecutionId)
-		return errors.New("Execution is already finished, not overriding")
+		// A worker may have written the terminal cache before the backend saved it.
+		if err := SetWorkflowExecution(ctx, *baseExecution, true); err != nil {
+			return err
+		}
+		if claimKey != "" {
+			if err := DeleteCache(ctx, claimKey); err != nil {
+				return err
+			}
+			claimKey = ""
+		}
+		if project.Environment == "onprem" {
+			return RunFixParentWorkflowResult(ctx, *baseExecution)
+		}
+		return nil
 	}
 
-	if len(baseExecution.Results) > len(execution.Results) {
-		if shouldReset == true {
-			// Letting it pass and override. This is to ensure worker can override
-			log.Printf("[INFO][%s] Allowing workflow execution override with status %s, %d results and %d actions", execution.ExecutionId, execution.Status, len(execution.Results), len(execution.Workflow.Actions))
+	if len(baseExecution.Results) > len(execution.Results) && shouldReset {
+		// Letting it pass and override. This is to ensure worker can override
+		log.Printf("[INFO][%s] Allowing workflow execution override with status %s, %d results and %d actions", execution.ExecutionId, execution.Status, len(execution.Results), len(execution.Workflow.Actions))
 
-			// Reset cache for all action results for Fixexecution
-			for _, result := range baseExecution.Results {
-				DeleteCache(ctx, fmt.Sprintf("%s_%s_result", execution.ExecutionId, result.Action.ID))
-				DeleteCache(ctx, fmt.Sprintf("%s_%s_sent", execution.ExecutionId, result.Action.ID))
-			}
-
-		} else {
-			return errors.New(fmt.Sprintf("Can't have less actions in a full execution than what exists: %d (old) vs %d (new)", len(baseExecution.Results), len(execution.Results)))
+		// Reset cache for all action results for Fixexecution
+		for _, result := range baseExecution.Results {
+			DeleteCache(ctx, fmt.Sprintf("%s_%s_result", execution.ExecutionId, result.Action.ID))
+			DeleteCache(ctx, fmt.Sprintf("%s_%s_sent", execution.ExecutionId, result.Action.ID))
 		}
 	}
 
-	if execution.Status == "EXECUTING" {
+	if !shouldReset {
+		// Delayed workers may omit newer results; retain them without reopening completed actions.
+		execution.Results = MergeExecutionResults(execution.Results, baseExecution.Results)
+	}
+	if execution.Status == "EXECUTING" || (!shouldReset && execution.Status == "FINISHED") {
 		//log.Printf("[INFO] Inside executing.")
 		extra := 0
 		for _, trigger := range execution.Workflow.Triggers {
@@ -25533,10 +25757,21 @@ func ValidateNewWorkerExecution(ctx context.Context, body []byte, shouldReset bo
 			}
 		}
 
-		if len(execution.Workflow.Actions)+extra == len(execution.Results) {
+		allFinished := len(execution.Workflow.Actions)+extra == len(execution.Results)
+		for _, result := range execution.Results {
+			if result.Status != "SUCCESS" && result.Status != "FINISHED" && result.Status != "SKIPPED" {
+				allFinished = false
+				break
+			}
+		}
+		if allFinished {
 			// 0x0elliot: remove log later
 			log.Printf("[INFO][%s] All actions have results (%d). Setting status to FINISHED. Actions: %d, Triggers: %d, Results: %d", execution.ExecutionId, len(execution.Workflow.Actions)+extra, len(execution.Workflow.Actions), len(execution.Workflow.Triggers), len(execution.Results))
 			execution.Status = "FINISHED"
+		} else if execution.Status == "FINISHED" {
+			// A delayed snapshot cannot finish work that its merged results still leave pending.
+			execution.Status = baseExecution.Status
+			execution.CompletedAt = baseExecution.CompletedAt
 		}
 	}
 
@@ -25609,22 +25844,31 @@ func ValidateNewWorkerExecution(ctx context.Context, body []byte, shouldReset bo
 		}
 	}
 
-	// Long convoluted way of validating and setting the value of a subflow that is also a loop
-	// timing issues / non-queues
-	_ = executionSet
-	//if executionSet {
-	//	RunFixParentWorkflowResult(ctx, execution)
-	//}
+	// A retained child can retry delivery, but must not hold its update lock
+	// while waiting for a parent on another Worker or backend replica.
+	if executionSet && err == nil && project.Environment == "onprem" &&
+		(execution.Status == "FINISHED" || execution.Status == "FAILURE" || execution.Status == "ABORTED") {
+		if claimKey != "" {
+			if err := DeleteCache(ctx, claimKey); err != nil {
+				return err
+			}
+			claimKey = ""
+		}
+		err = RunFixParentWorkflowResult(ctx, execution)
+	}
 
 	DeleteCache(ctx, fmt.Sprintf("workflowexecution_%s", execution.WorkflowId))
 	DeleteCache(ctx, fmt.Sprintf("workflowexecution_%s_50", execution.WorkflowId))
 	DeleteCache(ctx, fmt.Sprintf("workflowexecution_%s_100", execution.WorkflowId))
 
-	return nil
+	return err
 }
 
 // Only returning error as the point is for the current workflow to update the parent workflow
 func RunFixParentWorkflowResult(ctx context.Context, execution WorkflowExecution) error {
+	if project.Environment != "cloud" && (execution.Status == "FINISHED" || execution.Status == "FAILURE" || execution.Status == "ABORTED") && execution.ExecutionParent != "" && execution.ExecutionSourceAuth != "" && execution.ExecutionSourceNode != "" {
+		return updateExecutionParent(ctx, execution.ExecutionParent, execution.Result, execution.ExecutionSourceAuth, execution.ExecutionSourceNode, execution.ExecutionId)
+	}
 	//log.Printf("IS IT SUBFLOW?")
 	if len(execution.ExecutionParent) > 0 && execution.Status != "EXECUTING" && (project.Environment == "onprem" || project.Environment == "cloud") {
 
@@ -27519,6 +27763,44 @@ func DownloadFromUrl(ctx context.Context, url string) ([]byte, error) {
 // The slow parts of it on FIRST request without cache:
 // - Env loading (450ms)
 // - Org Auth loading (500ms)
+func findStartedSubflowExecution(ctx context.Context, parentID, nodeID, parentAuth, workflowID string) (*WorkflowExecution, error) {
+	filters := []map[string]interface{}{}
+	for field, value := range map[string]string{"execution_parent": parentID, "execution_source_node": nodeID, "execution_source_auth": parentAuth, "workflow_id": workflowID} {
+		filters = append(filters, map[string]interface{}{"match_phrase": map[string]string{field: value}})
+	}
+	query, err := json.Marshal(map[string]interface{}{"size": 1, "sort": []map[string]string{{"started_at": "asc"}}, "query": map[string]interface{}{"bool": map[string]interface{}{"filter": filters}}})
+	if err != nil {
+		return nil, err
+	}
+	response, err := project.Es.Search(ctx, &opensearchapi.SearchReq{Indices: []string{GetESIndexPrefix("workflowexecution")}, Body: bytes.NewReader(query)})
+	if err != nil {
+		return nil, fmt.Errorf("find previously started subflow: %w", err)
+	}
+	response.Inspect().Response.Body.Close()
+	if response.Timeout || response.Shards.Failed > 0 {
+		return nil, errors.New("previous subflow lookup was incomplete")
+	}
+	if len(response.Hits.Hits) == 0 {
+		return nil, nil
+	}
+	var child WorkflowExecution
+	if err := json.Unmarshal(response.Hits.Hits[0].Source, &child); err != nil {
+		return nil, err
+	}
+	if child.ExecutionId == "" || child.ExecutionParent != parentID || child.ExecutionSourceNode != nodeID || child.ExecutionSourceAuth != parentAuth || child.WorkflowId != workflowID {
+		return nil, errors.New("previous subflow lookup returned a different execution identity")
+	}
+	// Resolve the canonical record if the execution index has rolled over.
+	canonical, err := GetWorkflowExecution(ctx, child.ExecutionId)
+	if err != nil {
+		return nil, err
+	}
+	if canonical.ExecutionParent != parentID || canonical.ExecutionSourceNode != nodeID || canonical.ExecutionSourceAuth != parentAuth || canonical.WorkflowId != workflowID {
+		return nil, errors.New("canonical subflow has a different execution identity")
+	}
+	return canonical, nil
+}
+
 func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *http.Request, maxExecutionDepth int64) (WorkflowExecution, ExecInfo, string, error) {
 
 	// Check the URL for the workflow ID itself
@@ -27735,6 +28017,20 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 
 			if allowContinuation == false {
 				newExecId := fmt.Sprintf("%s_%s_subflowcheck", workflowExecution.ExecutionParent, workflowExecution.ExecutionSourceNode)
+				// The cache-only start marker disappears on restart. For a non-looped
+				// subflow, retain its existing persisted identity instead of starting it again.
+				if project.Environment == "onprem" && project.DbType == "opensearch" && workflowExecution.ExecutionSourceAuth != "" {
+					if parentExecution.Authorization != workflowExecution.ExecutionSourceAuth {
+						return workflowExecution, ExecInfo{}, "Invalid parent authorization", errors.New("invalid parent authorization for subflow")
+					}
+					child, err := findStartedSubflowExecution(ctx, workflowExecution.ExecutionParent, workflowExecution.ExecutionSourceNode, workflowExecution.ExecutionSourceAuth, workflow.ID)
+					if err != nil {
+						return workflowExecution, ExecInfo{}, "Failed checking previous subflow", err
+					}
+					if child != nil {
+						return *child, ExecInfo{AlreadyStarted: true}, "", nil
+					}
+				}
 				cache, err := GetCache(ctx, newExecId)
 				if err == nil {
 					cacheData := []byte(cache.([]uint8))
@@ -33205,7 +33501,8 @@ func ActionSkip(ctx context.Context, foundAction Action, exec *WorkflowExecution
 	}
 
 	//log.Printf("[DEBUG] Sending skip for action %s (%s) to URL %s", foundAction.Label, foundAction.AppName, streamUrl)
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		ctx,
 		"POST",
 		streamUrl,
 		bytes.NewBuffer([]byte(resultData)),
@@ -33215,7 +33512,7 @@ func ActionSkip(ctx context.Context, foundAction Action, exec *WorkflowExecution
 		return err
 	}
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: time.Minute}
 	newresp, err := client.Do(req)
 	if err != nil {
 		log.Printf("[ERROR] Error running SKIPPED request (%s): %s", foundAction.Label, err)
@@ -33223,16 +33520,29 @@ func ActionSkip(ctx context.Context, foundAction Action, exec *WorkflowExecution
 	}
 
 	defer newresp.Body.Close()
-	body, err := ioutil.ReadAll(newresp.Body)
+	body, err := ioutil.ReadAll(io.LimitReader(newresp.Body, 4096))
 	if err != nil {
 		log.Printf("[ERROR] Failed reading body when running SKIPPED request (%s): %s", foundAction.Label, err)
 		return err
 	}
 
+	if newresp.StatusCode != http.StatusOK {
+		return fmt.Errorf("skip callback for %s returned HTTP %d", foundAction.Label, newresp.StatusCode)
+	}
 	//log.Printf("[DEBUG] Skipped body return from %s (%d): %s", streamUrl, newresp.StatusCode, string(body))
 	if strings.Contains(string(body), "already finished") {
 		log.Printf("[WARNING] Data couldn't be re-inputted for %s.", foundAction.Label)
 		// DONT CHANGE THE ERROR OUTPUT HERE
+		return nil
+	}
+	var acknowledgement struct {
+		Success bool `json:"success"`
+	}
+	if err := json.Unmarshal(body, &acknowledgement); err != nil {
+		return fmt.Errorf("invalid skip callback acknowledgement: %w", err)
+	}
+	if !acknowledgement.Success {
+		return fmt.Errorf("skip callback for %s was rejected", foundAction.Label)
 	}
 	return nil
 }
@@ -36167,6 +36477,14 @@ func parseSubflowResults(ctx context.Context, result ActionResult) (ActionResult
 	var parentSubflowResult []SubflowData
 	err := json.Unmarshal([]byte(result.Result), &parentSubflowResult)
 	if err != nil {
+		var startup struct {
+			Success     *bool  `json:"success"`
+			ExecutionId string `json:"execution_id"`
+		}
+		if (result.Action.AppName == "shuffle-subflow" || result.Action.AppName == "Shuffle Workflow" || result.Action.AppName == "shuffle-subflow-v2") && json.Unmarshal([]byte(result.Result), &startup) == nil && startup.Success != nil && !*startup.Success && startup.ExecutionId == "" {
+			result.Status = "FAILURE"
+			return result, true
+		}
 		//log.Printf("[WARNING] Failed unmarshaling subflow result. This could be due to it not being a list: %s", err)
 		return result, false
 	}
@@ -36185,7 +36503,7 @@ func parseSubflowResults(ctx context.Context, result ActionResult) (ActionResult
 	failedCount := 0
 	for _, res := range parentSubflowResult {
 		// If value length = 0 for any, then check cache and add the result
-		if res.ResultSet && len(res.Result) > 0 {
+		if res.ResultSet {
 			//log.Printf("[DEBUG][%s] Got result set for subflow. Result: %#v", res.ExecutionId, res.Result)
 
 			newResults = append(newResults, res)
@@ -36208,13 +36526,9 @@ func parseSubflowResults(ctx context.Context, result ActionResult) (ActionResult
 		if err == nil {
 			cacheData := []byte(cache.([]uint8))
 			//log.Printf("[DEBUG] Cachedata for other subflow: '%s'", string(cacheData))
-			if len(cacheData) > 0 {
-				res.Result = string(cacheData)
-				res.ResultSet = true
-				finishedSubflows += 1
-			} else {
-				DeleteCache(ctx, subflowResultCacheId)
-			}
+			res.Result = string(cacheData)
+			res.ResultSet = true
+			finishedSubflows += 1
 
 		} else {
 			// Get the workflow execution for the subflow
@@ -36224,12 +36538,12 @@ func parseSubflowResults(ctx context.Context, result ActionResult) (ActionResult
 			subflowExecution, err := GetWorkflowExecution(ctx, res.ExecutionId)
 			//log.Printf("[DEBUG][%s] Got subflow execution: %s", res.ExecutionId, subflowExecution.Status)
 
-			if err != nil {
-				log.Printf("[ERROR] Failed getting subflow execution: %s", subflowExecution.Status)
+			if err != nil || subflowExecution == nil {
+				log.Printf("[ERROR] Failed getting subflow execution %s: %v", res.ExecutionId, err)
 			} else {
 				if subflowExecution.Status == "EXECUTING" {
 					//DeleteCache(ctx, fmt.Sprintf("workflowexecution_%s", res.ExecutionId))
-				} else if subflowExecution.Status != "EXECUTING" {
+				} else if subflowExecution.Status == "FINISHED" || subflowExecution.Status == "ABORTED" || subflowExecution.Status == "FAILURE" || subflowExecution.Status == "SUCCESS" {
 					// Ensure it gets the last result based on CompletedAt
 					//log.Printf("[DEBUG] NOT EXECUTING!!")
 					foundResult := ActionResult{}

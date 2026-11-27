@@ -2,6 +2,7 @@ package shuffle
 
 import (
 	//"github.com/goccy/go-json"
+	"bytes"
 	"encoding/json"
 	"context"
 	"fmt"
@@ -13,22 +14,155 @@ import (
 	"os"
 	"strings"
 	"math/rand"
+	"net"
 	"io/ioutil"
 
 	"cloud.google.com/go/datastore"
+	gomemcache "github.com/bradfitz/gomemcache/memcache"
 	"github.com/shuffle/opensearch-go/v4/opensearchapi"
 )
+
+// MergeExecutionResults retains completed work and merges out-of-order subflow children.
+func MergeExecutionResults(incoming, saved []ActionResult) []ActionResult {
+	retained := make(map[string]ActionResult, len(saved))
+	for _, result := range saved {
+		retained[result.Action.ID] = result
+	}
+	for index, result := range incoming {
+		previous, found := retained[result.Action.ID]
+		if !found {
+			continue
+		}
+		delete(retained, result.Action.ID)
+		if previous.Status == "SUCCESS" || previous.Status == "FINISHED" || previous.Status == "SKIPPED" || previous.Status == "FAILURE" || previous.Status == "ABORTED" ||
+			(previous.Status == "WAITING" && (result.Status == "EXECUTING" || (result.Status == "WAITING" && result.Result == ""))) {
+			incoming[index] = previous
+			continue
+		}
+		if previous.Status != "WAITING" || (result.Status != "WAITING" && result.Status != "SUCCESS") ||
+			(previous.Action.AppName != "shuffle-subflow" && result.Action.AppName != "shuffle-subflow") {
+			continue
+		}
+		var children, previousChildren []SubflowData
+		if json.Unmarshal([]byte(result.Result), &children) != nil || len(children) == 0 ||
+			json.Unmarshal([]byte(previous.Result), &previousChildren) != nil || len(previousChildren) == 0 {
+			continue
+		}
+		positions := make(map[string]int, len(children))
+		for childIndex, child := range children {
+			positions[child.ExecutionId] = childIndex
+		}
+		for _, child := range previousChildren {
+			if childIndex, exists := positions[child.ExecutionId]; exists {
+				if child.ResultSet || child.Result != "" {
+					children[childIndex] = child
+				}
+			} else {
+				positions[child.ExecutionId] = len(children)
+				children = append(children, child)
+			}
+		}
+		result.Status = "SUCCESS"
+		for _, child := range children {
+			if !child.ResultSet && child.Result == "" {
+				result.Status = "WAITING"
+				break
+			}
+		}
+		if data, err := json.Marshal(children); err == nil {
+			result.Result = string(data)
+			incoming[index] = result
+		}
+	}
+	for _, result := range saved {
+		if _, missing := retained[result.Action.ID]; missing {
+			incoming = append(incoming, result)
+			delete(retained, result.Action.ID)
+		}
+	}
+	return incoming
+}
 
 // A file built single-handedly for optimising executions. Functions:
 // - Fixexecution 
 // - Setexecution
 // - Getexecution
 
+// Propagate skips in the snapshot, without re-entering an execution update lock.
+func propagateSkippedResults(execution *WorkflowExecution) bool {
+	if execution.Status != "EXECUTING" {
+		return false
+	}
+	statuses := make(map[string]string, len(execution.Results))
+	queue := []string{}
+	for _, result := range execution.Results {
+		if statuses[result.Action.ID] != "SUCCESS" && statuses[result.Action.ID] != "FINISHED" {
+			statuses[result.Action.ID] = result.Status
+		}
+		if result.Status == "SKIPPED" {
+			queue = append(queue, result.Action.ID)
+		}
+	}
+	if len(queue) == 0 {
+		return false
+	}
+	parents, children := map[string][]string{}, map[string][]string{}
+	for _, branch := range execution.Workflow.Branches {
+		parents[branch.DestinationID] = append(parents[branch.DestinationID], branch.SourceID)
+		children[branch.SourceID] = append(children[branch.SourceID], branch.DestinationID)
+	}
+	changed := false
+	for index := 0; index < len(queue); index++ {
+		for _, id := range children[queue[index]] {
+			if _, exists := statuses[id]; exists || id == execution.Start || id == execution.Workflow.Start {
+				continue
+			}
+			blocked := true
+			for _, parent := range parents[id] {
+				if statuses[parent] != "SKIPPED" && statuses[parent] != "FAILURE" && statuses[parent] != "ABORTED" {
+					blocked = false
+					break
+				}
+			}
+			if !blocked {
+				continue
+			}
+			action := GetAction(*execution, id, "")
+			if action.ID == "" {
+				continue
+			}
+			if action.AppName == "Shuffle Workflow" {
+				action.AppName = "shuffle-subflow"
+			}
+			action = Action{
+				ID: action.ID, Name: action.Name, Label: action.Label, AppName: action.AppName, AppVersion: action.AppVersion,
+				Parameters: append([]WorkflowAppActionParameter(nil), action.Parameters...), ExecutionVariable: action.ExecutionVariable,
+			}
+			for index, parameter := range action.Parameters {
+				if parameter.Configuration {
+					action.Parameters[index].Value = ""
+				}
+			}
+			execution.Results = append(execution.Results, ActionResult{
+				Action: action, ExecutionId: execution.ExecutionId, Authorization: execution.Authorization,
+				Status: "SKIPPED", Result: `{"success": false, "reason": "Skipped because of previous node"}`,
+			})
+			statuses[id] = "SKIPPED"
+			queue = append(queue, id)
+			changed = true
+		}
+	}
+	return changed
+}
+
 func Fixexecution(ctx context.Context, workflowExecution WorkflowExecution) (WorkflowExecution, bool) {
 	dbsave := false
 	workflowExecution.Workflow.Image = ""
 
 	workflowExecution = cleanupProtectedKeys(workflowExecution)
+	if project.Environment != "cloud" && propagateSkippedResults(&workflowExecution) {
+		dbsave = true
+	}
 	validation, err := GetExecutionValidation(ctx, workflowExecution.ExecutionId)
 	if err == nil {
 		if workflowExecution.NotificationsCreated > 0 {
@@ -542,28 +676,9 @@ func Fixexecution(ctx context.Context, workflowExecution WorkflowExecution) (Wor
 				//log.Printf("HANDLE HERE: %s", tmpResult.Status)
 
 				if changed && (tmpResult.Status == "SUCCESS" || tmpResult.Status == "FAILURE") {
-					// Making sure we don't infinite loop :)
-					// Keeping for 1 minute, as that's the rerun period
-					cacheKey := fmt.Sprintf("%s_%s_sent", workflowExecution.ExecutionId, tmpResult.Action.ID)
-					cache, err := GetCache(ctx, cacheKey)
-					if err == nil && cache != nil {
-						//SetCache(ctx, cacheKey, []byte("1"), 1)
-
-						result = tmpResult
-					} else {
-						SetCache(ctx, cacheKey, []byte("1"), 1)
-
-						log.Printf("[DEBUG][%s] Found waiting result for %s, now with status %s. Sending request to self for the full response of it", workflowExecution.ExecutionId, result.Action.ID, tmpResult.Status)
-
-						// Forcing a resend to handle transaction normally
-						actionData, err := json.Marshal(tmpResult)
-						if err == nil {
-							ResendActionResult(actionData, 4)
-						} else {
-							//result = tmpResult
-						}
-					}
-
+					// Merge under the caller's lock; a self-request would re-enter it.
+					result = tmpResult
+					dbsave = true
 				} else {
 					//result = tmpResult
 				}
@@ -601,7 +716,7 @@ func Fixexecution(ctx context.Context, workflowExecution WorkflowExecution) (Wor
 
 	// Check for failures before setting to finished
 	// Update execution parent
-	if workflowExecution.Status == "EXECUTING" {
+	if workflowExecution.Status == "EXECUTING" && workflowExecution.Workflow.Configuration.ExitOnError {
 
 		for _, result := range workflowExecution.Results {
 			if result.Status == "FAILURE" || result.Status == "ABORTED" {
@@ -766,9 +881,9 @@ func SetWorkflowExecution(ctx context.Context, workflowExecution WorkflowExecuti
 	}
 
 	// FIXME: This right here has caused more problems during dev than anything
-	if (os.Getenv("SHUFFLE_SWARM_CONFIG") == "run" || project.Environment == "worker" || standalone || os.Getenv("STANDALONE") == "true") && !strings.Contains(strings.ToLower(hostname), "backend") {
+	if project.Environment == "worker" || standalone || os.Getenv("STANDALONE") == "true" || (project.Environment == "" && os.Getenv("SHUFFLE_SWARM_CONFIG") == "run" && !strings.Contains(strings.ToLower(hostname), "backend")) {
 		if debug {
-			log.Printf("[DEBUG] Not saving execution to DB (just cache), since we are running in swarm or standalone mode.")
+			log.Printf("[DEBUG] Not saving execution to DB (just cache), since we are running in a worker or standalone mode.")
 		}
 
 		return nil
@@ -923,6 +1038,18 @@ func SetWorkflowExecution(ctx context.Context, workflowExecution WorkflowExecuti
 				}
 			}
 
+			var timeout net.Error
+			if err != nil && errors.As(err, &timeout) && timeout.Timeout() {
+				// A lost write acknowledgement is successful only if the exact snapshot is durable.
+				stored, readErr := getWorkflowExecutionByAliasSearch(ctx, strings.ToLower(GetESIndexPrefix(nameKey)), workflowExecution.ExecutionId)
+				if readErr == nil {
+					storedData, marshalErr := json.Marshal(stored)
+					if marshalErr == nil && bytes.Equal(storedData, executionData) {
+						log.Printf("[INFO][%s] Verified persisted execution after write acknowledgement timed out", workflowExecution.ExecutionId)
+						err = nil
+					}
+				}
+			}
 			if err != nil {
 				log.Printf("[ERROR] Failed saving new execution %s: %s", workflowExecution.ExecutionId, err)
 				return err
@@ -1144,7 +1271,7 @@ func GetWorkflowExecution(ctx context.Context, id string, bypassCache ...bool) (
 		}
 	}
 
-	if (os.Getenv("SHUFFLE_SWARM_CONFIG") == "run" || project.Environment == "worker" || standalone || os.Getenv("STANDALONE") == "true") && project.Environment != "cloud" {
+	if ((project.Environment == "" && os.Getenv("SHUFFLE_SWARM_CONFIG") == "run") || project.Environment == "worker" || standalone || os.Getenv("STANDALONE") == "true") && project.Environment != "cloud" {
 		return workflowExecution, errors.New("ExecutionId doesn't exist in cache")
 	}
 
@@ -1341,14 +1468,30 @@ func GetWorkflowExecution(ctx context.Context, id string, bypassCache ...bool) (
 
 	//log.Printf("[DEBUG] Returned execution %s with %d results (2)", id, len(workflowExecution.Results))
 
-	if project.CacheDb && workflowExecution.Authorization != "" {
+	if project.CacheDb && !skipCache && workflowExecution.Authorization != "" {
+		if len(memcached) > 0 {
+			claimKey := cacheKey + "_update"
+			claimed, err := ClaimCacheKey(claimKey, 120)
+			if err != nil || !claimed {
+				return workflowExecution, getErr
+			}
+			defer DeleteCache(ctx, claimKey)
+			// A database read started before a Worker update must not overwrite its cache.
+			if _, err := GetCache(ctx, cacheKey); !errors.Is(err, gomemcache.ErrCacheMiss) {
+				return workflowExecution, getErr
+			}
+		}
 		newexecution, err := json.Marshal(workflowExecution)
 		if err != nil {
 			log.Printf("[WARNING] Failed marshalling execution: %s", err)
 			return workflowExecution, getErr
 		}
 
-		err = SetCache(ctx, id, newexecution, 600)
+		if len(memcached) == 0 {
+			_ = requestCache.Add(cacheKey, newexecution, 600*time.Minute)
+			return workflowExecution, getErr
+		}
+		err = SetCache(ctx, cacheKey, newexecution, 600)
 		if err != nil {
 			log.Printf("[WARNING] Failed updating execution: %s", err)
 		}
