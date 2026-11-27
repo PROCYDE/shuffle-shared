@@ -1,3 +1,9 @@
+> **PROCYDE fork** of [Shuffle/shuffle-shared](https://github.com/Shuffle/shuffle-shared): the latest
+> upstream plus a few changes for self-hosted, air-gapped use. What the fork
+> changes, how it is maintained and the state of its upstream pull requests
+> are described in [PROCYDE/Shuffle](https://github.com/PROCYDE/Shuffle#procyde-shuffle-fork).
+> We publish no releases or packages; contributions belong upstream.
+
 # Shuffle-shared
 A repository containing structures and commonly used functions between different deployments on Shuffle. Here to ensure consistency and not re-making the same functions multiple places.
 
