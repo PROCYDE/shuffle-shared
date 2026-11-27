@@ -18146,6 +18146,23 @@ func HandleGenerateProvisionUrl(resp http.ResponseWriter, request *http.Request)
 func GetRequestIp(r *http.Request) string {
 	// Check the actual IP that is inbound
 	forwardedFor := r.Header.Get("X-Forwarded-For")
+
+	// Clients can send any X-Forwarded-For header, so its first entry can't
+	// be trusted. With SHUFFLE_TRUSTED_PROXY_COUNT set to the number of
+	// proxies in front of Shuffle, the address that the outermost trusted
+	// proxy saw is used instead.
+	if forwardedFor != "" {
+		if trusted, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SHUFFLE_TRUSTED_PROXY_COUNT"))); err == nil && trusted > 0 {
+			addresses := strings.Split(forwardedFor, ",")
+			index := len(addresses) - trusted
+			if index < 0 {
+				index = 0
+			}
+
+			return strings.TrimSpace(addresses[index])
+		}
+	}
+
 	if forwardedFor != "" {
 		// The X-Forwarded-For header can contain a comma-separated list of IP addresses.
 		// The client's IP is usually the first one.
@@ -36224,6 +36241,18 @@ func ValidateRequestOverload(resp http.ResponseWriter, request *http.Request, am
 	maxAmount := 5
 	if len(amount) > 0 {
 		maxAmount = amount[0]
+	}
+
+	// SHUFFLE_REQUEST_LIMIT_PER_MINUTE raises the limit of every endpoint to
+	// at least this many requests per minute and IP. 0 turns the limit off,
+	// e.g. when a proxy in front of Shuffle already limits requests.
+	if configured, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SHUFFLE_REQUEST_LIMIT_PER_MINUTE"))); err == nil {
+		if configured == 0 {
+			return nil
+		}
+		if configured > maxAmount {
+			maxAmount = configured
+		}
 	}
 
 	// Max amount per minute
