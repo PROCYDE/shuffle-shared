@@ -3738,6 +3738,11 @@ func FixOpensearchIndexPrefix(ctx context.Context) (OpensearchPrefixFixResult, e
 		return result, errors.New(result.Reason)
 	}
 
+	// PROCYDE: delegate to package osindex; see opensearch_index_management.go.
+	if true {
+		return repairOpensearchIndexes(ctx)
+	}
+
 	opensearchUrl := strings.TrimRight(strings.TrimSpace(strings.Split(os.Getenv("SHUFFLE_OPENSEARCH_URL"), ",")[0]), "/")
 	if len(opensearchUrl) == 0 {
 		opensearchUrl = "https://shuffle-opensearch:9200"
@@ -4435,7 +4440,15 @@ func HandleFixOpensearchPrefix(resp http.ResponseWriter, request *http.Request) 
 	}
 
 	ctx := GetContext(request)
-	result, err := FixOpensearchIndexPrefix(ctx)
+	// PROCYDE: a repair may copy indices and block writes in the whole
+	// cluster, so only support users start one ("osindex migrate" otherwise);
+	// other admins see what it would do.
+	var result OpensearchPrefixFixResult
+	if user.SupportAccess {
+		result, err = FixOpensearchIndexPrefix(ctx)
+	} else {
+		result, err = planOpensearchIndexes(ctx)
+	}
 	if err != nil {
 		log.Printf("[ERROR] Failed fixing opensearch index prefix: %s", err)
 		result.Success = false
