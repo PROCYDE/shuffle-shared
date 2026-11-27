@@ -3952,7 +3952,7 @@ func HandlePut(swagger *openapi3.Swagger, api WorkflowApp, extraParameters []Wor
 }
 
 func GetAppRequirements() string {
-	return "requests==2.32.3\nurllib3==2.3.0\nliquidpy==0.8.2\nMarkupSafe==3.0.2\nflask[async]==3.1.0\nfunctions-framework==3.10.2\npython-dateutil==2.9.0.post0\nPyJWT==2.10.1\ncryptography==44.0.2\nshufflepy==0.2.2\nshuffle-sdk==0.0.41"
+	return "requests==2.32.3\ncertifi>=2026.10.23\nurllib3==2.3.0\nliquidpy==0.8.2\nMarkupSafe==3.0.2\nflask[async]==3.1.0\nfunctions-framework==3.10.2\npython-dateutil==2.9.0.post0\nPyJWT==2.10.1\ncryptography==44.0.2\nshufflepy==0.2.2\nshuffle-sdk==0.0.41"
 }
 
 // Removes JSON values from the input
@@ -4265,9 +4265,10 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 	baseUrl := os.Getenv("BASE_URL")
 	//log.Printf("[DEBUG] Trying to download image %s from backend %s as it doesn't exist", imageName, baseUrl)
 
-	if !ArrayContains(downloadedImages, imageName) {
-		downloadedImages = append(downloadedImages, imageName)
-	}
+	// NOTE: imageName is deliberately NOT added to downloadedImages here. Marking
+	// it before the load + retag actually succeed means a failed attempt makes
+	// every retry short-circuit on the check above and report a false success.
+	// It gets added at the end of this function instead.
 
 	dockerImgUrl := fmt.Sprintf("%s/api/v1/get_docker_image?image=%s", baseUrl, strings.Replace(imageName, " ", "-", -1))
 
@@ -4613,6 +4614,34 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 
 				break
 			}
+
+			// The archive may hold an image the host already has, in which case
+			// nothing new shows up above. Fall back to any local image carrying
+			// the same tag suffix, so we still have something to retag from.
+			if tagSource == imageName && !imageExistsLocally(postload, imageName) {
+				for _, item := range postload {
+					for _, repoTag := range item.RepoTags {
+						if strings.Contains(repoTag, "<none>") {
+							continue
+						}
+
+						repoSplit := strings.Split(repoTag, ":")
+						if len(repoSplit) < 2 {
+							continue
+						}
+
+						repoTagSuffix := repoSplit[len(repoSplit)-1]
+						if repoTagSuffix == tag || isSameAppOtherIdTag(tag, repoTagSuffix) {
+							tagSource = repoTag
+							break
+						}
+					}
+
+					if tagSource != imageName {
+						break
+					}
+				}
+			}
 		}
 
 		if tagSource != imageName {
@@ -4637,9 +4666,60 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 
 	}
 
+	// Only marked as downloaded once the image is loaded AND tagged as imageName,
+	// so a failure earlier on doesn't make later retries short-circuit.
+	if !ArrayContains(downloadedImages, imageName) {
+		downloadedImages = append(downloadedImages, imageName)
+	}
+
 	//log.Printf("[INFO] Successfully loaded image %s: %s", imageName, string(body))
 
 	return nil
+}
+
+// isSameAppOtherIdTag reports whether candidate is the same app as wanted, but
+// tagged with an app ID instead of a version. Private apps are stored as
+// <appname>_<appid>, while the worker asks for <appname>_<appversion>, so an
+// earlier download can leave the image on the host under a name we never look
+// for. Only a 32 character hex suffix counts, to avoid matching another version
+// of the same app.
+func isSameAppOtherIdTag(wanted, candidate string) bool {
+	cut := strings.LastIndex(wanted, "_")
+	if cut < 1 {
+		return false
+	}
+
+	prefix := wanted[:cut+1]
+	if !strings.HasPrefix(candidate, prefix) {
+		return false
+	}
+
+	suffix := candidate[len(prefix):]
+	if len(suffix) != 32 {
+		return false
+	}
+
+	for _, char := range suffix {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return false
+		}
+	}
+
+	return true
+}
+
+// imageExistsLocally reports whether any of the listed images already carries
+// the exact reference we want, meaning no retag is needed.
+func imageExistsLocally(images []dockerimage.Summary, reference string) bool {
+	for _, item := range images {
+		for _, repoTag := range item.RepoTags {
+			if repoTag == reference {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func GetAppNameSplit(version DockerRequestCheck) (string, string, string, error) {

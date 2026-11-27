@@ -56,7 +56,7 @@ import (
 var requestCache = cache.New(60*time.Minute, 60*time.Minute)
 
 var memcached = os.Getenv("SHUFFLE_MEMCACHED")
-var mc = gomemcache.New(memcached)
+var mc = newShuffleMemcacheClient(strings.Split(memcached, ",")...)
 
 var gceProject = os.Getenv("SHUFFLE_GCEPROJECT")
 var propagateUrl = os.Getenv("SHUFFLE_PROPAGATE_URL")
@@ -213,6 +213,15 @@ func SetOrgStatistics(ctx context.Context, stats ExecutionInfo, id string) error
 
 // Cache handlers
 func DeleteCache(ctx context.Context, name string) error {
+	if len(name) == 0 {
+		return nil
+	}
+
+	name = strings.Replace(name, " ", "_", -1)
+	if len(name) > maxCacheKeyLength || !regexp.MustCompile(`^[a-zA-Z0-9_.:-]+$`).MatchString(name) {
+		name = md5sum([]byte(name))
+	}
+
 	if len(memcached) > 0 {
 		return mc.Delete(name)
 	}
@@ -297,7 +306,7 @@ func GetCache(ctx context.Context, name string) (interface{}, error) {
 			}
 		}
 
-		return "", errors.New(fmt.Sprintf("No cache found in SHUFFLE_MEMCACHED for %s", originalKey))
+		return "", fmt.Errorf("No cache found in SHUFFLE_MEMCACHED for %s: %w", originalKey, err)
 	}
 
 	if false {
@@ -354,6 +363,26 @@ func GetCache(ctx context.Context, name string) (interface{}, error) {
 	}
 
 	return "", errors.New(fmt.Sprintf("No cache found for %s", originalKey))
+}
+
+// ClaimCacheKey atomically creates a short-lived key in shared Memcached.
+func ClaimCacheKey(name string, expirationSeconds int32) (bool, error) {
+	name = strings.ReplaceAll(strings.TrimSpace(name), " ", "_")
+	if name == "" {
+		return false, errors.New("cache claim key cannot be empty")
+	}
+	if expirationSeconds < 1 {
+		return false, errors.New("cache claim expiration must be greater than zero")
+	}
+	if len(memcached) == 0 {
+		return false, errors.New("SHUFFLE_MEMCACHED is required for atomic cache claims")
+	}
+
+	return mc.Add(&gomemcache.Item{
+		Key:        name,
+		Value:      []byte("1"),
+		Expiration: expirationSeconds,
+	})
 }
 
 // Sets a key in cache. Expiration is in minutes, unless you pass in useMilliseconds=true
@@ -762,7 +791,202 @@ func GetEsConfig(defaultCreds bool) *opensearchapi.Client {
 	return es
 }
 
-func getWorkflowExecutionByAliasSearch(ctx context.Context, aliasName, id string) (*WorkflowExecution, error) {
+// Document.Get refuses an alias that points at more than one index. When that
+// happens, search the alias instead and take the newest matching document.
+// Returns the raw _source so each caller can unmarshal its own struct.
+func getDocFromAliasSearch(ctx context.Context, aliasName, id string) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	query := map[string]interface{}{
+		"size": 1,
+		"query": map[string]interface{}{
+			"ids": map[string]interface{}{
+				"values": []string{id},
+			},
+		},
+		"sort": []map[string]interface{}{
+			{
+				"edited": map[string]interface{}{
+					"order":         "desc",
+					"unmapped_type": "long",
+				},
+			},
+			{
+				"created": map[string]interface{}{
+					"order":         "desc",
+					"unmapped_type": "long",
+				},
+			},
+		},
+	}
+
+	if err := json.NewEncoder(&buf).Encode(query); err != nil {
+		return nil, err
+	}
+
+	resp, err := project.Es.Search(ctx, &opensearchapi.SearchReq{
+		Indices: []string{aliasName},
+		Body:    &buf,
+		Params:  opensearchapi.SearchParams{TrackTotalHits: true},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	res := resp.Inspect().Response
+	defer res.Body.Close()
+
+	if res.StatusCode == 404 {
+		return nil, errors.New("document doesn't exist")
+	}
+
+	respBody, err := ioutil.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if res.StatusCode != 200 && res.StatusCode != 201 {
+		return nil, fmt.Errorf("failed alias lookup on %s. status=%d body=%s", aliasName, res.StatusCode, string(respBody))
+	}
+
+	wrapped := struct {
+		Hits struct {
+			Hits []struct {
+				Source json.RawMessage `json:"_source"`
+			} `json:"hits"`
+		} `json:"hits"`
+	}{}
+
+	if err := json.Unmarshal(respBody, &wrapped); err != nil {
+		return nil, err
+	}
+
+	if len(wrapped.Hits.Hits) == 0 {
+		return nil, errors.New("document doesn't exist")
+	}
+
+	return wrapped.Hits.Hits[0].Source, nil
+}
+
+// Handles org_statistics aliases pointing to more than one index by resolving
+// every concrete index and reading the document directly from each one.
+func getOrgStatisticsFromAliasIndices(ctx context.Context, aliasName, id string) (*ExecutionInfo, error) {
+	aliasResp, err := project.Es.Indices.Alias.Get(ctx, opensearchapi.AliasGetReq{
+		Indices: []string{"*"},
+		Alias:   []string{aliasName},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed resolving org_statistics alias %s: %w", aliasName, err)
+	}
+
+	type aliasDetails struct {
+		IsWriteIndex bool `json:"is_write_index,omitempty"`
+	}
+	type candidate struct {
+		Index        string
+		IsWriteIndex bool
+		Stats        ExecutionInfo
+	}
+
+	indices := make([]candidate, 0, len(aliasResp.Indices))
+	for indexName, index := range aliasResp.Indices {
+		rawAlias, ok := index.Aliases[aliasName]
+		if !ok {
+			continue
+		}
+
+		details := aliasDetails{}
+		if len(rawAlias) > 0 {
+			if err := json.Unmarshal(rawAlias, &details); err != nil {
+				return nil, fmt.Errorf("failed parsing alias %s metadata for index %s: %w", aliasName, indexName, err)
+			}
+		}
+		indices = append(indices, candidate{Index: indexName, IsWriteIndex: details.IsWriteIndex})
+	}
+	if len(indices) == 0 {
+		return nil, fmt.Errorf("org_statistics alias %s has no concrete indices", aliasName)
+	}
+
+	ids := []string{id}
+	if loweredID := strings.ToLower(id); loweredID != id {
+		ids = append(ids, loweredID)
+	}
+
+	candidates := []candidate{}
+	for _, index := range indices {
+		for _, documentID := range ids {
+			resp, err := project.Es.Document.Get(ctx, opensearchapi.DocumentGetReq{
+				Index:      index.Index,
+				DocumentID: documentID,
+			})
+			if err != nil {
+				if strings.Contains(err.Error(), "status: 404") {
+					continue
+				}
+				return nil, fmt.Errorf("failed reading org statistics %s from index %s: %w", id, index.Index, err)
+			}
+
+			if !resp.Found {
+				continue
+			}
+
+			stats := ExecutionInfo{}
+			if err := json.Unmarshal(resp.Source, &stats); err != nil {
+				return nil, fmt.Errorf("failed parsing org statistics %s from index %s: %w", id, index.Index, err)
+			}
+
+			index.Stats = stats
+			candidates = append(candidates, index)
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("Org statistics doesn't exist")
+	}
+
+	// Prefer the most complete history. Date and rollover metadata only break
+	// ties, so usage counter values do not influence which document is returned.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		iEntries := len(candidates[i].Stats.DailyStatistics) + len(candidates[i].Stats.OnpremStats)
+		jEntries := len(candidates[j].Stats.DailyStatistics) + len(candidates[j].Stats.OnpremStats)
+		if iEntries != jEntries {
+			return iEntries > jEntries
+		}
+		iDate := latestOrgStatisticsDate(candidates[i].Stats)
+		jDate := latestOrgStatisticsDate(candidates[j].Stats)
+		if !iDate.Equal(jDate) {
+			return iDate.After(jDate)
+		}
+		if candidates[i].IsWriteIndex != candidates[j].IsWriteIndex {
+			return candidates[i].IsWriteIndex
+		}
+		iGeneration := getOpensearchGeneration(candidates[i].Index)
+		jGeneration := getOpensearchGeneration(candidates[j].Index)
+		if iGeneration != jGeneration {
+			return iGeneration > jGeneration
+		}
+		return candidates[i].Index > candidates[j].Index
+	})
+
+	return &candidates[0].Stats, nil
+}
+
+func latestOrgStatisticsDate(stats ExecutionInfo) time.Time {
+	latest := time.Time{}
+	for _, daily := range stats.DailyStatistics {
+		if daily.Date.After(latest) {
+			latest = daily.Date
+		}
+	}
+	for _, daily := range stats.OnpremStats {
+		if daily.Date.After(latest) {
+			latest = daily.Date
+		}
+	}
+
+	return latest
+}
+
+func getNotificationAliasSearch(ctx context.Context, aliasName, id string) (*Notification, error) {
 	var buf bytes.Buffer
 	query := map[string]interface{}{
 		"size": 1,
@@ -800,6 +1024,123 @@ func getWorkflowExecutionByAliasSearch(ctx context.Context, aliasName, id string
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	res := resp.Inspect().Response
+	defer res.Body.Close()
+
+	if res.StatusCode == 404 {
+		return nil, errors.New("notification doesn't exist")
+	}
+
+	respBody, err := ioutil.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if res.StatusCode != 200 && res.StatusCode != 201 {
+		return nil, fmt.Errorf("failed notitication alias lookup. status=%d body=%s", res.StatusCode, string(respBody))
+	}
+
+	wrapped := NotificationSearchWrapper{}
+	err = json.Unmarshal(respBody, &wrapped)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(wrapped.Hits.Hits) == 0 {
+		return nil, errors.New("notification doesn't exist")
+	}
+
+	found := wrapped.Hits.Hits[0].Source
+	return &found, nil
+}
+func getWorkflowExecutionByAliasSearch(ctx context.Context, aliasName, id string) (*WorkflowExecution, error) {
+	alias, err := project.Es.Indices.Alias.Get(ctx, opensearchapi.AliasGetReq{Indices: []string{"*"}, Alias: []string{aliasName}})
+	if err != nil && !strings.Contains(err.Error(), "status: 404") {
+		return nil, fmt.Errorf("resolve execution alias %s: %w", aliasName, err)
+	}
+	indices := []string{}
+	writeIndices := map[string]bool{}
+	if err == nil {
+		defer alias.Inspect().Response.Body.Close()
+		for name, index := range alias.Indices {
+			metadata, exists := index.Aliases[aliasName]
+			if !exists {
+				continue
+			}
+			var details struct {
+				IsWriteIndex bool `json:"is_write_index"`
+			}
+			if len(metadata) > 0 {
+				if err := json.Unmarshal(metadata, &details); err != nil {
+					return nil, fmt.Errorf("decode execution alias metadata for %s: %w", name, err)
+				}
+			}
+			_, generationErr := strconv.ParseUint(strings.TrimPrefix(name, aliasName+"-"), 10, 64)
+			if !details.IsWriteIndex && name != aliasName && (!strings.HasPrefix(name, aliasName+"-") || generationErr != nil) {
+				continue
+			}
+			indices = append(indices, name)
+			writeIndices[name] = details.IsWriteIndex
+		}
+	}
+	if err == nil && len(indices) == 0 {
+		return nil, errors.New("execution alias has no canonical indices")
+	}
+	// Executions have no edited/created fields. Prefer the write index, then rollover generation.
+	sort.Slice(indices, func(i, j int) bool {
+		if writeIndices[indices[i]] != writeIndices[indices[j]] {
+			return writeIndices[indices[i]]
+		}
+		left, right := getOpensearchGeneration(indices[i]), getOpensearchGeneration(indices[j])
+		if left != right {
+			return left > right
+		}
+		return indices[i] > indices[j]
+	})
+	var buf bytes.Buffer
+	query := map[string]interface{}{
+		"size": 1,
+		"query": map[string]interface{}{
+			"ids": map[string]interface{}{
+				"values": []string{id},
+			},
+		},
+	}
+	if len(indices) > 0 {
+		priority := make([]map[string]interface{}, 0, len(indices))
+		for position, index := range indices {
+			priority = append(priority, map[string]interface{}{"constant_score": map[string]interface{}{
+				"filter": map[string]interface{}{"term": map[string]string{"_index": index}},
+				"boost": len(indices) - position,
+			}})
+		}
+		query["query"] = map[string]interface{}{"bool": map[string]interface{}{
+			"filter": query["query"], "should": priority, "minimum_should_match": 1,
+		}}
+		query["sort"] = []map[string]interface{}{{"_score": "desc"}}
+	}
+
+	if err := json.NewEncoder(&buf).Encode(query); err != nil {
+		return nil, err
+	}
+
+	allowPartialResults := false
+	resp, err := project.Es.Search(ctx, &opensearchapi.SearchReq{
+		Indices: []string{aliasName},
+		Body:    &buf,
+		Params: opensearchapi.SearchParams{
+			TrackTotalHits:            true,
+			AllowPartialSearchResults: &allowPartialResults,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Timeout || resp.Shards.Failed > 0 {
+		resp.Inspect().Response.Body.Close()
+		return nil, errors.New("execution alias lookup returned incomplete results")
 	}
 
 	res := resp.Inspect().Response
@@ -1072,49 +1413,57 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 			DocumentID: id,
 		})
 
-		if err != nil {
-			if debug {
-				log.Printf("[WARNING] Error in org STATS get: %s", err)
+		loadedFromAlias := false
+		if err != nil && strings.Contains(err.Error(), "has more than one index associated with it") {
+			orgStatistics, err = getOrgStatisticsFromAliasIndices(ctx, strings.ToLower(GetESIndexPrefix(nameKey)), id)
+			if err != nil {
+				log.Printf("[WARNING] Error in org STATS alias get: %s", err)
+				return err
 			}
-			//return err
+			loadedFromAlias = true
+		} else if err != nil && !strings.Contains(err.Error(), "status: 404") {
+			log.Printf("[WARNING] Error in org STATS get: %s", err)
+			return err
 		}
 
-		res := resp.Inspect().Response
-		defer res.Body.Close()
-		respBody, bodyErr := ioutil.ReadAll(res.Body)
-		if err != nil || bodyErr != nil || res.StatusCode >= 300 {
-			log.Printf("[WARNING] Failed getting org STATS body: %s. Resp: %d. Body err: %s", err, res.StatusCode, bodyErr)
+		if !loadedFromAlias {
+			res := resp.Inspect().Response
+			defer res.Body.Close()
+			respBody, bodyErr := ioutil.ReadAll(res.Body)
+			if err != nil || bodyErr != nil || res.StatusCode >= 300 {
+				log.Printf("[WARNING] Failed getting org STATS body: %s. Resp: %d. Body err: %s", err, res.StatusCode, bodyErr)
 
-			// Init the org stats if it doesn't exist
-			if res.StatusCode == 404 {
-				orgStatistics.OrgId = orgId
-				orgStatistics = HandleIncrement(dataType, orgStatistics, dbDumpInterval)
-				orgStatistics = handleDailyCacheUpdate(orgStatistics)
+				// Init the org stats if it doesn't exist
+				if res.StatusCode == 404 {
+					orgStatistics.OrgId = orgId
+					orgStatistics = HandleIncrement(dataType, orgStatistics, dbDumpInterval)
+					orgStatistics = handleDailyCacheUpdate(orgStatistics)
 
-				marshalledData, err := json.Marshal(orgStatistics)
-				if err != nil {
-					log.Printf("[ERROR] Failed marshalling org STATS body: %s", err)
-				} else {
-					err := indexEs(ctx, nameKey, id, marshalledData)
+					marshalledData, err := json.Marshal(orgStatistics)
 					if err != nil {
-						log.Printf("[ERROR] Failed indexing org STATS body: %s", err)
+						log.Printf("[ERROR] Failed marshalling org STATS body: %s", err)
 					} else {
-						log.Printf("[DEBUG] Indexed org STATS body for %s", orgId)
+						err := indexEs(ctx, nameKey, id, marshalledData)
+						if err != nil {
+							log.Printf("[ERROR] Failed indexing org STATS body: %s", err)
+						} else {
+							log.Printf("[DEBUG] Indexed org STATS body for %s", orgId)
+						}
 					}
 				}
+
+				return err
 			}
 
-			return err
-		}
+			orgStatsWrapper := &ExecutionInfoWrapper{}
+			err = json.Unmarshal(respBody, &orgStatsWrapper)
+			if err != nil {
+				log.Printf("[ERROR] Failed unmarshalling org STATS body: %s", err)
+				return err
+			}
 
-		orgStatsWrapper := &ExecutionInfoWrapper{}
-		err = json.Unmarshal(respBody, &orgStatsWrapper)
-		if err != nil {
-			log.Printf("[ERROR] Failed unmarshalling org STATS body: %s", err)
-			return err
+			orgStatistics = &orgStatsWrapper.Source
 		}
-
-		orgStatistics = &orgStatsWrapper.Source
 		if orgStatistics.OrgName == "" || orgStatistics.OrgName == orgStatistics.OrgId {
 			org, err := GetOrg(ctx, orgId)
 			if err == nil {
@@ -1165,9 +1514,9 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 					time.Sleep(time.Duration(200*(i+1)) * time.Millisecond)
 					continue
 				} else {
-						log.Printf("[ERROR] Failed getting stats in increment: %s", err)
-						tx.Rollback()
-						return err
+					log.Printf("[ERROR] Failed getting stats in increment: %s", err)
+					tx.Rollback()
+					return err
 				}
 			}
 
@@ -1651,15 +2000,28 @@ func GetExecutionVariables(ctx context.Context, executionId string) (string, int
 }
 
 func getExecutionFileValue(ctx context.Context, workflowExecution WorkflowExecution, action ActionResult) (string, error) {
+	expectedSize := 0
+	if strings.Contains(action.Result, "Result too large to handle") {
+		var placeholder struct {
+			Size int `json:"size"`
+		}
+		if err := json.Unmarshal([]byte(action.Result), &placeholder); err == nil {
+			expectedSize = placeholder.Size
+		}
+	}
 	fileID := action.Action.ID
-	if len(fileID) == 0 && len(action.Result) > 0 {
+	if len(action.Result) > 0 {
 		parsedPlaceholder := map[string]interface{}{}
 		if err := json.Unmarshal([]byte(action.Result), &parsedPlaceholder); err == nil {
 			if parsedID, ok := parsedPlaceholder["id"].(string); ok && len(parsedID) > 0 {
 				prefix := fmt.Sprintf("%s_", workflowExecution.ExecutionId)
 				if strings.HasPrefix(parsedID, prefix) {
-					fileID = strings.TrimPrefix(parsedID, prefix)
-				} else {
+					referencedID := strings.TrimPrefix(parsedID, prefix)
+					// Result can reference an action's file rather than execution_result.
+					if len(fileID) == 0 || (referencedID != "" && referencedID != "." && referencedID != ".." && filepath.Base(referencedID) == referencedID) {
+						fileID = referencedID
+					}
+				} else if len(fileID) == 0 {
 					fileID = parsedID
 				}
 			}
@@ -1677,7 +2039,7 @@ func getExecutionFileValue(ctx context.Context, workflowExecution WorkflowExecut
 		cache, err := GetCache(ctx, cacheKey)
 		if err == nil {
 			cacheData := string(cache.([]uint8))
-			if len(cacheData) > 0 {
+			if len(cacheData) > 0 && (expectedSize <= 0 || len(cacheData) == expectedSize) {
 				if isAgentAction(action.Action) {
 					cacheData = cleanAgentResultString(cacheData)
 				}
@@ -1746,6 +2108,9 @@ func getExecutionFileValue(ctx context.Context, workflowExecution WorkflowExecut
 		}
 	}
 
+	if len(data) == 0 || (expectedSize > 0 && len(data) != expectedSize) {
+		return "", fmt.Errorf("incomplete large execution file %s: got %d bytes, expected %d", fullParsedPath, len(data), expectedSize)
+	}
 	if project.CacheDb {
 		err = SetCache(ctx, cacheKey, data, 30)
 		if err != nil {
@@ -3217,6 +3582,7 @@ func GetWorkflow(ctx context.Context, id string, skipHealth ...bool) (*Workflow,
 					}
 				}
 
+				restoreDistributedWorkflowBranches(ctx, workflow)
 				if len(skipHealth) == 0 || (len(skipHealth) > 0 && !skipHealth[0]) {
 					healthWorkflow, _, err := GetStaticWorkflowHealth(ctx, *workflow)
 					if err != nil {
@@ -3335,8 +3701,8 @@ func GetWorkflow(ctx context.Context, id string, skipHealth ...bool) (*Workflow,
 	newWorkflow := FixWorkflowPosition(ctx, *workflow)
 	workflow = &newWorkflow
 
+	restoreDistributedWorkflowBranches(ctx, workflow)
 	if len(skipHealth) == 0 || (len(skipHealth) > 0 && !skipHealth[0]) {
-
 		healthWorkflow, _, err := GetStaticWorkflowHealth(ctx, *workflow)
 		if err != nil {
 			if !strings.Contains(err.Error(), "Org ID not set") {
@@ -3364,6 +3730,51 @@ func GetWorkflow(ctx context.Context, id string, skipHealth ...bool) (*Workflow,
 	}
 
 	return workflow, nil
+}
+
+// Recover inherited connections on reads without overwriting concurrently edited child settings.
+func restoreDistributedWorkflowBranches(ctx context.Context, workflow *Workflow) {
+	if workflow.ParentWorkflowId == "" || workflow.ParentWorkflowId == workflow.ID || workflow.OrgId == "" || len(workflow.Branches) != 0 {
+		return
+	}
+
+	// Read only the stored parent graph; avoid stale cache and recursive child recovery.
+	parent := &Workflow{}
+	var err error
+	if project.DbType == "opensearch" {
+		parent, err = getWorkflowByAliasSearch(ctx, strings.ToLower(GetESIndexPrefix("workflow")), workflow.ParentWorkflowId)
+	} else {
+		err = project.Dbclient.Get(ctx, datastore.NameKey("workflow", strings.ToLower(workflow.ParentWorkflowId), nil), parent)
+	}
+	if err != nil || parent.ID != workflow.ParentWorkflowId || parent.OrgId == workflow.OrgId || !ArrayContains(parent.SuborgDistribution, workflow.OrgId) {
+		return
+	}
+
+	controlledNodes := make(map[string]bool)
+	for _, action := range workflow.Actions {
+		if action.ParentControlled {
+			controlledNodes[action.ID] = true
+		}
+	}
+	for _, trigger := range workflow.Triggers {
+		if trigger.ParentControlled && trigger.ReplacementForTrigger != "" {
+			controlledNodes[trigger.ID] = true
+		}
+	}
+
+	branches := make([]Branch, 0, len(parent.Branches))
+	for _, branch := range parent.Branches {
+		branch = mapParentBranchToChildTriggers(branch, workflow.Triggers)
+		if !controlledNodes[branch.SourceID] || !controlledNodes[branch.DestinationID] {
+			return
+		}
+		branch.ParentControlled = true
+		branches = append(branches, branch)
+	}
+	if len(branches) > 0 {
+		workflow.Branches = branches
+		log.Printf("[INFO] Recovered %d inherited connections for distributed workflow %s from parent %s", len(branches), workflow.ID, parent.ID)
+	}
 }
 
 func getWorkflowByAliasSearch(ctx context.Context, aliasName, id string) (*Workflow, error) {
@@ -3454,22 +3865,32 @@ func GetOrgStatistics(ctx context.Context, orgId string) (*ExecutionInfo, error)
 
 	if project.DbType == "opensearch" {
 		shouldInitializeStats := false
+		loadedFromAlias := false
 
 		resp, err := project.Es.Document.Get(ctx, opensearchapi.DocumentGetReq{
 			Index:      strings.ToLower(GetESIndexPrefix(nameKey)),
 			DocumentID: orgId,
 		})
 
-		if err != nil && !strings.Contains(err.Error(), "status: 404") {
-			log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
-			return stats, err
-		}
-
 		if err != nil && strings.Contains(err.Error(), "status: 404") {
 			shouldInitializeStats = true
 		}
 
-		if !shouldInitializeStats {
+		if err != nil && strings.Contains(err.Error(), "has more than one index associated with it") {
+			fallbackStats, fallbackErr := getOrgStatisticsFromAliasIndices(ctx, strings.ToLower(GetESIndexPrefix(nameKey)), orgId)
+			if fallbackErr != nil {
+				log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
+				log.Printf("[ERROR] Org stats alias fallback failed for %s: %s", cacheKey, fallbackErr)
+				return stats, fallbackErr
+			}
+			stats = fallbackStats
+			loadedFromAlias = true
+		} else if err != nil && !strings.Contains(err.Error(), "status: 404") {
+			log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
+			return stats, err
+		}
+
+		if !shouldInitializeStats && !loadedFromAlias {
 			res := resp.Inspect().Response
 			defer res.Body.Close()
 			if res.StatusCode == 404 {
@@ -3885,7 +4306,7 @@ func GetAllWorkflowsByQuery(ctx context.Context, user User, maxAmount int, curso
 			if err != iterator.Done {
 				log.Printf("[WARNING] Failed fetching workflow results for org %s: %v", user.ActiveOrg.Id, err)
 
-				// Check if query contains edited or not 
+				// Check if query contains edited or not
 				if strings.Contains(fmt.Sprintf("%s", err), "FailedPrecondition desc") && strings.Contains(fmt.Sprintf("%#v", query), "edited") {
 					log.Printf("[ERROR] Retrying workflow query without Edited sort due to error: %s", err)
 
@@ -4711,8 +5132,6 @@ func GetOrg(ctx context.Context, id string, bypassCache ...bool) (*Org, error) {
 }
 
 func init() {
-	mc.Timeout = 2000 * time.Millisecond
-
 	isValid := checkImportPath()
 	if !isValid {
 		time.Sleep(time.Duration(600+rand.Intn(600)) * time.Second)
@@ -5848,6 +6267,7 @@ func DeleteKey(ctx context.Context, entity string, value string, orgIdList ...st
 	}
 
 	DeleteCache(ctx, fmt.Sprintf("%s_%s", entity, value))
+	defer DeleteCache(ctx, fmt.Sprintf("%s_%s", entity, value))
 	if len(value) == 0 {
 		//log.Printf("[WARNING] Couldn't delete %s because value (id) must be longer than 0", entity)
 		return errors.New("Value to delete must be larger than 0")
@@ -5855,6 +6275,10 @@ func DeleteKey(ctx context.Context, entity string, value string, orgIdList ...st
 
 	if project.DbType == "opensearch" {
 		//log.Printf("[DEBUG] Deleting from index '%s' with item '%s' from opensearch", entity, value)
+		// A document delete targets only the write index; older copies remain searchable after rollover.
+		if ArrayContains(GetOpensearchBaseIndexes(), entity) {
+			return deleteDocumentByQueryAcrossAlias(ctx, strings.ToLower(GetESIndexPrefix(entity)), value)
+		}
 
 		resp, err := project.Es.Document.Delete(ctx, opensearchapi.DocumentDeleteReq{
 			Index:      strings.ToLower(GetESIndexPrefix(entity)),
@@ -5942,9 +6366,11 @@ func deleteDocumentByQueryAcrossAlias(ctx context.Context, aliasName, documentID
 		return err
 	}
 
+	refresh := true
 	resp, err := project.Es.Document.DeleteByQuery(ctx, opensearchapi.DocumentDeleteByQueryReq{
 		Indices: []string{aliasName},
 		Body:    bytes.NewReader(queryBytes),
+		Params:  opensearchapi.DocumentDeleteByQueryParams{Refresh: &refresh},
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "not_found") {
@@ -5968,6 +6394,10 @@ func deleteDocumentByQueryAcrossAlias(ctx context.Context, aliasName, documentID
 		}
 
 		return fmt.Errorf("delete by query failed with status %d: %s", res.StatusCode, string(responseData))
+	}
+
+	if resp.TimedOut || resp.VersionConflicts > 0 || len(resp.Failures) > 0 {
+		return fmt.Errorf("incomplete delete for %s/%s: timed_out=%v version_conflicts=%d failures=%d", aliasName, documentID, resp.TimedOut, resp.VersionConflicts, len(resp.Failures))
 	}
 
 	return nil
@@ -9896,6 +10326,25 @@ func ListChildWorkflows(ctx context.Context, originalId string) ([]Workflow, err
 	var workflows []Workflow
 	var err error
 
+	latestChildren := func(children []Workflow) []Workflow {
+		sort.SliceStable(children, func(i, j int) bool {
+			if children[i].Edited == children[j].Edited {
+				return children[i].Created > children[j].Created
+			}
+			return children[i].Edited > children[j].Edited
+		})
+		seen := make(map[string]bool, len(children))
+		latest := make([]Workflow, 0, len(children))
+		for _, child := range children {
+			if seen[child.ID] {
+				continue
+			}
+			seen[child.ID] = true
+			latest = append(latest, child)
+		}
+		return latest
+	}
+
 	nameKey := "workflow"
 	cacheKey := fmt.Sprintf("%s_%s_childworkflows", nameKey, originalId)
 	if project.CacheDb {
@@ -9904,12 +10353,7 @@ func ListChildWorkflows(ctx context.Context, originalId string) ([]Workflow, err
 			cacheData := []byte(cache.([]uint8))
 			err = json.Unmarshal(cacheData, &workflows)
 			if err == nil || len(workflows) > 0 {
-
-				sort.Slice(workflows, func(i, j int) bool {
-					return workflows[i].Edited > workflows[j].Edited
-				})
-
-				return workflows, nil
+				return latestChildren(workflows), nil
 			}
 		} else {
 			//log.Printf("[DEBUG] Failed getting cache for workflow (3): %s", err)
@@ -9926,6 +10370,9 @@ func ListChildWorkflows(ctx context.Context, originalId string) ([]Workflow, err
 		var buf bytes.Buffer
 		query := map[string]interface{}{
 			"size": 1000,
+			"sort": []map[string]interface{}{
+				{"edited": map[string]interface{}{"order": "desc", "unmapped_type": "long"}},
+			},
 			"query": map[string]interface{}{
 				"match": map[string]interface{}{
 					"parentorg_workflow": originalId,
@@ -10043,10 +10490,8 @@ func ListChildWorkflows(ctx context.Context, originalId string) ([]Workflow, err
 		}
 	}
 
-	// Sort by edited
-	sort.Slice(workflows, func(i, j int) bool {
-		return workflows[i].Edited > workflows[j].Edited
-	})
+	// Rollover aliases can return older copies of the same child; never propagate both.
+	workflows = latestChildren(workflows)
 
 	// Reduces it in case the distribution changes
 	// Ensures suborg workflows can still exist, but not be shown
@@ -10130,6 +10575,9 @@ func ListWorkflowRevisions(ctx context.Context, originalId string, amount int) (
 		var buf bytes.Buffer
 		query := map[string]interface{}{
 			"size": amount,
+			"sort": []map[string]interface{}{
+				{"edited": map[string]interface{}{"order": "desc", "unmapped_type": "long"}},
+			},
 			"query": map[string]interface{}{
 				"match": map[string]interface{}{
 					"id": originalId,
@@ -10359,19 +10807,20 @@ func SetWorkflowRevision(ctx context.Context, workflow Workflow) error {
 
 	trimOversizedWorkflowImages(&workflow)
 
-	// Tet ID to be an md5 for name+ID+action+triggers+variables
+	// Include connections so a branch-only edit cannot overwrite its previous revision.
 	// this makes sure overwrites don't happen, and duplicates aren't kept
 	// json marshal actions
 	actionData, actionerr := json.Marshal(workflow.Actions)
+	branchData, brancherr := json.Marshal(workflow.Branches)
 	triggerData, triggererr := json.Marshal(workflow.Triggers)
 	variableData, variableerr := json.Marshal(workflow.WorkflowVariables)
 
-	if actionerr != nil || triggererr != nil || variableerr != nil {
+	if actionerr != nil || brancherr != nil || triggererr != nil || variableerr != nil {
 		log.Printf("[WARNING] Failed marshalling in set workflow revision: %s", actionerr)
 		return nil
 	}
 
-	workflowHashString := fmt.Sprintf("%s_%s_%s_%s_%s", workflow.Name, workflow.ID, string(actionData), string(triggerData), string(variableData))
+	workflowHashString := fmt.Sprintf("%s_%s_%s_%s_%s_%s", workflow.Name, workflow.ID, string(actionData), string(branchData), string(triggerData), string(variableData))
 	// md5 of workflowHashString
 	hasher := md5.New()
 	hasher.Write([]byte(workflowHashString))
@@ -10412,8 +10861,8 @@ func SetWorkflowRevision(ctx context.Context, workflow Workflow) error {
 		DeleteCache(ctx, fmt.Sprintf("%s_%s", nameKey, workflow.ID))
 
 		// For workflow revision backups
-		go DeleteCache(ctx, fmt.Sprintf("%s_%s_1", nameKey, workflow.ID))
-		go DeleteCache(ctx, fmt.Sprintf("%s_%s_200", nameKey, workflow.ID))
+		DeleteCache(ctx, fmt.Sprintf("%s_%s_1", nameKey, workflow.ID))
+		DeleteCache(ctx, fmt.Sprintf("%s_%s_200", nameKey, workflow.ID))
 		// Actively used keys
 		DeleteCache(ctx, fmt.Sprintf("%s_%s_2", nameKey, workflow.ID))
 		DeleteCache(ctx, fmt.Sprintf("%s_%s_50", nameKey, workflow.ID))
@@ -12179,7 +12628,16 @@ func GetNotification(ctx context.Context, id string) (*Notification, error) {
 			Index:      strings.ToLower(GetESIndexPrefix(nameKey)),
 			DocumentID: id,
 		})
-		if err != nil {
+
+		if err != nil && strings.Contains(err.Error(), "has more than one index associated with it") {
+			curFile, err = getNotificationAliasSearch(ctx, nameKey, id)
+			if err != nil {
+				log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
+				return &Notification{}, err
+			}
+
+			return curFile, nil
+		} else if err != nil {
 			log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
 			return &Notification{}, err
 		}
@@ -14482,7 +14940,19 @@ func GetAllWorkflowExecutions(ctx context.Context, workflowId string, amount int
 			}
 		}
 
-		//return executions, nil
+		// OpenSearch search results can briefly lag behind a completed execution.
+		// Use the direct execution read for active entries so callers do not see an
+		// older EXECUTING state after the terminal state has already been saved.
+		for execIndex, execution := range executions {
+			if execution.Status != "EXECUTING" {
+				continue
+			}
+
+			newExecution, err := GetWorkflowExecution(ctx, execution.ExecutionId)
+			if err == nil {
+				executions[execIndex] = *newExecution
+			}
+		}
 	} else {
 		// FIXME: Sorting doesn't seem to work...
 		//StartedAt          int64          `json:"started_at" datastore:"started_at"`
@@ -15302,33 +15772,45 @@ func GetDatastoreCategoryConfig(ctx context.Context, orgId, category string) (*D
 			DocumentID: id,
 		})
 		if err != nil {
-			if debug {
-				log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
+			if !strings.Contains(err.Error(), "has more than one index associated with it") {
+				if debug {
+					log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
+				}
+				return categoryData, err
 			}
-			return categoryData, err
-		}
 
-		res := resp.Inspect().Response
-		defer res.Body.Close()
-		if res.StatusCode == 404 {
-			if project.CacheDb {
-				_ = SetCache(ctx, cacheKey, []byte(`{"id":"__none__"}`), 60)
+			source, fallbackErr := getDocFromAliasSearch(ctx, strings.ToLower(GetESIndexPrefix(nameKey)), id)
+			if fallbackErr != nil {
+				log.Printf("[WARNING] Datastore category alias fallback failed for %s: %s", cacheKey, fallbackErr)
+				return categoryData, fallbackErr
 			}
-			return categoryData, errors.New("Key doesn't exist")
-		}
 
-		respBody, err := ioutil.ReadAll(res.Body)
-		if err != nil {
-			return categoryData, err
-		}
+			if err := json.Unmarshal(source, categoryData); err != nil {
+				return categoryData, err
+			}
+		} else {
+			res := resp.Inspect().Response
+			defer res.Body.Close()
+			if res.StatusCode == 404 {
+				if project.CacheDb {
+					_ = SetCache(ctx, cacheKey, []byte(`{"id":"__none__"}`), 60)
+				}
+				return categoryData, errors.New("Key doesn't exist")
+			}
 
-		wrapped := DatastoreCategoryKeyWrapper{}
-		err = json.Unmarshal(respBody, &wrapped)
-		if err != nil {
-			return categoryData, err
-		}
+			respBody, err := ioutil.ReadAll(res.Body)
+			if err != nil {
+				return categoryData, err
+			}
 
-		categoryData = &wrapped.Source
+			wrapped := DatastoreCategoryKeyWrapper{}
+			err = json.Unmarshal(respBody, &wrapped)
+			if err != nil {
+				return categoryData, err
+			}
+
+			categoryData = &wrapped.Source
+		}
 	} else {
 		key := datastore.NameKey(nameKey, id, nil)
 
@@ -17153,6 +17635,8 @@ func RunInit(dbclient datastore.Client, storageClient storage.Client, gceProject
 		kmsDebug = true
 	}
 
+	memcached = os.Getenv("SHUFFLE_MEMCACHED")
+
 	// docker run -p 11211:11211 --name memcache -d memcached -m 100
 	log.Printf("[DEBUG] Starting with memcached address '%s' (SHUFFLE_MEMCACHED). If this is empty, fallback to default (appengine / local). Name: '%s'", memcached, environment)
 
@@ -17169,13 +17653,11 @@ func RunInit(dbclient datastore.Client, storageClient storage.Client, gceProject
 			}
 
 			log.Printf("[DEBUG] Multiple memcached servers detected. Split into %#v", newMemcached)
-			mc = gomemcache.New(newMemcached...)
+			mc = newShuffleMemcacheClient(newMemcached...)
 		} else {
 			log.Printf("[DEBUG] Initializing single memcached client with memcached url: %s", memcached)
-			mc = gomemcache.New(memcached)
+			mc = newShuffleMemcacheClient(memcached)
 		}
-
-		mc.Timeout = 10 * time.Second
 	}
 
 	requestCache = cache.New(35*time.Minute, 35*time.Minute)
@@ -20807,28 +21289,40 @@ func GetDatastoreNGramItem(ctx context.Context, key string) (*NGramItem, error) 
 			DocumentID: key,
 		})
 		if err != nil {
-			log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
-			return ngramItem, err
-		}
+			if !strings.Contains(err.Error(), "has more than one index associated with it") {
+				log.Printf("[WARNING] Error for %s: %s", cacheKey, err)
+				return ngramItem, err
+			}
 
-		res := resp.Inspect().Response
-		defer res.Body.Close()
-		if res.StatusCode == 404 {
-			return ngramItem, errors.New("Item doesn't exist")
-		}
+			source, fallbackErr := getDocFromAliasSearch(ctx, strings.ToLower(GetESIndexPrefix(nameKey)), key)
+			if fallbackErr != nil {
+				log.Printf("[WARNING] Ngram alias fallback failed for %s: %s", cacheKey, fallbackErr)
+				return ngramItem, fallbackErr
+			}
 
-		respBody, err := ioutil.ReadAll(res.Body)
-		if err != nil {
-			return ngramItem, err
-		}
+			if err := json.Unmarshal(source, ngramItem); err != nil {
+				return ngramItem, err
+			}
+		} else {
+			res := resp.Inspect().Response
+			defer res.Body.Close()
+			if res.StatusCode == 404 {
+				return ngramItem, errors.New("Item doesn't exist")
+			}
 
-		wrapped := NgramItemWrapper{}
-		err = json.Unmarshal(respBody, &wrapped)
-		if err != nil {
-			return ngramItem, err
-		}
+			respBody, err := ioutil.ReadAll(res.Body)
+			if err != nil {
+				return ngramItem, err
+			}
 
-		ngramItem = &wrapped.Source
+			wrapped := NgramItemWrapper{}
+			err = json.Unmarshal(respBody, &wrapped)
+			if err != nil {
+				return ngramItem, err
+			}
+
+			ngramItem = &wrapped.Source
+		}
 	} else {
 		// Get the ngram item from the datastore
 		var getErr error
@@ -20906,7 +21400,7 @@ func InitOpensearchIndexes() {
 	log.Printf("[INFO] Configuring Opensearch indexes for scaling")
 
 	ctx := context.Background()
-	opensearchUrl := strings.TrimRight(os.Getenv("SHUFFLE_OPENSEARCH_URL"), "/")
+	opensearchUrl := strings.TrimRight(strings.TrimSpace(strings.Split(os.Getenv("SHUFFLE_OPENSEARCH_URL"), ",")[0]), "/")
 	if len(opensearchUrl) == 0 {
 		opensearchUrl = "https://shuffle-opensearch:9200"
 	}
@@ -21044,36 +21538,7 @@ func InitOpensearchIndexes() {
 				log.Printf("[WARNING] Error creating index %s: %s", index, err)
 			}
 
-			// Make sure if the resource exist it is part of correct alias
-			if strings.Contains(fmt.Sprintf("%s", err), "resource_already_exists_exception") {
-				body := fmt.Sprintf(`{
-				  "actions": [
-				    {
-				      "add": {
-				        "index": "%s",
-				        "alias": "%s",
-				        "is_write_index": true
-				      }
-				    }
-				  ]
-				}`, initialIndexName, index)
-
-				aliasResp, aerr := project.Es.Aliases(ctx, opensearchapi.AliasesReq{
-					Body: strings.NewReader(body),
-				})
-				if aerr != nil {
-					log.Printf("[WARNING] Failed to ensure alias %s for index %s: %s", index, initialIndexName, aerr)
-					return
-				}
-
-				res := aliasResp.Inspect().Response
-				defer res.Body.Close()
-
-				if res.StatusCode >= 300 {
-					log.Printf("[WARNING] Alias enforcement failed: %s", res.String())
-					return
-				}
-			}
+			// Prefix repair already handles aliases; never reset a rolled writer to 000001.
 		} else {
 			if res.IsError() {
 				if !strings.Contains(res.String(), "resource_already_exists_exception") {
