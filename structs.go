@@ -3742,6 +3742,8 @@ type OpenidUserinfo struct {
 	Sub   string   `json:"sub"`
 	Email string   `json:"email"`
 	Roles []string `json:"roles"`
+	// EmailVerified is nil if the provider does not send the claim.
+	EmailVerified *bool `json:"email_verified,omitempty"`
 	// EmailVerified bool     `json:"email_verified"`
 	// Groups        []string `json:"groups"`
 	// RealmAccess   struct {
