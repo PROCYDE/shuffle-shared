@@ -367,6 +367,11 @@ func GetCache(ctx context.Context, name string) (interface{}, error) {
 
 // ClaimCacheKey atomically creates a short-lived key in shared Memcached.
 func ClaimCacheKey(name string, expirationSeconds int32) (bool, error) {
+	return claimCacheKey(name, expirationSeconds, claimRetryTime)
+}
+
+// claimCacheKey retries for retryTime while memcached is unavailable.
+func claimCacheKey(name string, expirationSeconds int32, retryTime time.Duration) (bool, error) {
 	name = strings.ReplaceAll(strings.TrimSpace(name), " ", "_")
 	if name == "" {
 		return false, errors.New("cache claim key cannot be empty")
@@ -378,11 +383,11 @@ func ClaimCacheKey(name string, expirationSeconds int32) (bool, error) {
 		return false, errors.New("SHUFFLE_MEMCACHED is required for atomic cache claims")
 	}
 
-	return mc.Add(&gomemcache.Item{
+	return mc.Claim(&gomemcache.Item{
 		Key:        name,
-		Value:      []byte("1"),
+		Value:      []byte(uuid.NewV4().String()),
 		Expiration: expirationSeconds,
-	})
+	}, retryTime)
 }
 
 // Sets a key in cache. Expiration is in minutes, unless you pass in useMilliseconds=true

@@ -126,6 +126,11 @@ func HandleOpenIdStart(resp http.ResponseWriter, request *http.Request) {
 		authURL, state, err = newOpenIDLogin(request, *org, User{}, "")
 		if err != nil {
 			log.Printf("[ERROR] Starting OpenID login for org %s: %s", org.Id, err)
+			if errors.Is(err, errStoreOpenIDState) {
+				resp.WriteHeader(http.StatusServiceUnavailable)
+				resp.Write([]byte(`{"success": false, "reason": "Could not store the login, please try again"}`))
+				return
+			}
 			resp.WriteHeader(http.StatusBadGateway)
 			resp.Write([]byte(`{"success": false, "reason": "Could not reach the identity provider"}`))
 			return
