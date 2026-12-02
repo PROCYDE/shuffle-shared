@@ -17951,6 +17951,8 @@ func warnIfOpenIDTransactionsAreLocal() {
 	})
 }
 
+var errStoreOpenIDState = errors.New("failed to store OpenID state")
+
 // Store login state through the cache abstraction. With SHUFFLE_MEMCACHED this
 // is shared across backend replicas; otherwise it intentionally falls back to
 // the existing local cache and warns because callbacks must reach the same pod.
@@ -17968,8 +17970,10 @@ func storeOpenIDLoginTransaction(state string, transaction oidcLoginTransaction)
 	}
 
 	warnIfOpenIDTransactionsAreLocal()
-	if err := SetCache(context.Background(), openIDLoginTransactionCacheKey(state), data, openIDLoginTransactionExpirationMinutes); err != nil {
-		return fmt.Errorf("failed to store OpenID state: %w", err)
+	if err := retryMemcache(func() error {
+		return SetCache(context.Background(), openIDLoginTransactionCacheKey(state), data, openIDLoginTransactionExpirationMinutes)
+	}); err != nil {
+		return fmt.Errorf("%w: %w", errStoreOpenIDState, err)
 	}
 
 	return nil
@@ -17994,7 +17998,17 @@ func peekOpenIDLoginTransaction(state string) (oidcLoginTransaction, error) {
 		return oidcLoginTransaction{}, errors.New("OpenID state is empty")
 	}
 
-	cachedTransaction, err := GetCache(context.Background(), openIDLoginTransactionCacheKey(state))
+	var cachedTransaction interface{}
+	read := func() (err error) {
+		cachedTransaction, err = GetCache(context.Background(), openIDLoginTransactionCacheKey(state))
+		return err
+	}
+	var err error
+	if len(memcached) > 0 {
+		err = retryMemcache(read)
+	} else {
+		err = read()
+	}
 	if err != nil {
 		return oidcLoginTransaction{}, errors.New("invalid OpenID state")
 	}
@@ -18015,14 +18029,32 @@ func peekOpenIDLoginTransaction(state string) (oidcLoginTransaction, error) {
 	return transaction, nil
 }
 
-// consumeOpenIDLoginTransaction reads a login transaction and deletes it, so
-// a callback can only be used once.
+var openIDLocalConsumeMutex sync.Mutex
+
+// consumeOpenIDLoginTransaction reads a login transaction and uses it up, so
+// that only one of several callbacks gets it.
 func consumeOpenIDLoginTransaction(state string) (oidcLoginTransaction, error) {
+	if len(memcached) == 0 {
+		openIDLocalConsumeMutex.Lock()
+		defer openIDLocalConsumeMutex.Unlock()
+	}
 	transaction, err := peekOpenIDLoginTransaction(state)
 	if err != nil {
 		return transaction, err
 	}
-	DeleteCache(context.Background(), openIDLoginTransactionCacheKey(state))
+	key := openIDLoginTransactionCacheKey(state)
+	if len(memcached) > 0 {
+		claimed, err := claimCacheKey(key+"_used", openIDLoginTransactionExpirationMinutes*60, memcacheRetryTime)
+		if err != nil {
+			return oidcLoginTransaction{}, fmt.Errorf("failed to use up OpenID state: %w", err)
+		}
+		if !claimed {
+			return oidcLoginTransaction{}, errors.New("OpenID state was already used")
+		}
+	}
+	if err := DeleteCache(context.Background(), key); err != nil {
+		log.Printf("[WARNING] Failed deleting a used OpenID state: %s", err)
+	}
 	return transaction, nil
 }
 
