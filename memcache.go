@@ -1,10 +1,13 @@
 package shuffle
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"log"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -17,7 +20,6 @@ import (
 type shuffleMemcacheServer struct {
 	address       string
 	client        *gomemcache.Client
-	selector      *gomemcache.ServerList
 	disabledUntil time.Time
 }
 
@@ -38,6 +40,24 @@ func memcacheMaxIdleConns() int {
 	return 64
 }
 
+// memcacheAddress is a memcached server as configured. gomemcache.ServerList
+// resolves the name once and keeps the IP, or no server at all if the lookup
+// fails at startup. Here the name is resolved for every new connection.
+type memcacheAddress string
+
+func (address memcacheAddress) Network() string {
+	if strings.Contains(string(address), "/") {
+		return "unix"
+	}
+	return "tcp"
+}
+
+func (address memcacheAddress) String() string { return string(address) }
+
+func (address memcacheAddress) PickServer(string) (net.Addr, error) { return address, nil }
+
+func (address memcacheAddress) Each(f func(net.Addr) error) error { return f(address) }
+
 func newShuffleMemcacheClient(addresses ...string) *shuffleMemcacheClient {
 	client := &shuffleMemcacheClient{}
 	for _, address := range addresses {
@@ -46,15 +66,12 @@ func newShuffleMemcacheClient(addresses ...string) *shuffleMemcacheClient {
 			continue
 		}
 
-		selector := &gomemcache.ServerList{}
-		_ = selector.SetServers(address)
-		memcacheClient := gomemcache.NewFromSelector(selector)
+		memcacheClient := gomemcache.NewFromSelector(memcacheAddress(address))
 		memcacheClient.Timeout = 2 * time.Second
 		memcacheClient.MaxIdleConns = memcacheMaxIdleConns()
 		client.servers = append(client.servers, &shuffleMemcacheServer{
-			address:  address,
-			client:   memcacheClient,
-			selector: selector,
+			address: address,
+			client:  memcacheClient,
 		})
 	}
 
@@ -87,16 +104,18 @@ func (client *shuffleMemcacheClient) disableServer(server *shuffleMemcacheServer
 	client.mutex.Lock()
 	wasDisabled := now.Before(server.disabledUntil)
 	// Claims also probe disabled replicas. Do not let repeated failures keep
-	// moving the deadline, or DNS can never refresh while executions are active.
+	// moving the deadline.
 	if !wasDisabled {
 		server.disabledUntil = now.Add(30 * time.Second)
 	}
 	client.mutex.Unlock()
 
 	if !wasDisabled {
-		// New() resolves only once; refresh DNS after failures instead of keeping an empty or stale selector forever.
-		if err := server.selector.SetServers(server.address); err != nil {
-			log.Printf("[WARNING] Failed refreshing Memcached server address %s: %s", server.address, err)
+		// After a restart of the server all idle connections are dead. Keep them
+		// after a timeout: under load new connections would make it worse.
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			_ = server.client.Close()
 		}
 		log.Printf("[WARNING] Disabling unavailable Memcached server %s for 30 seconds: %s", server.address, err)
 	}
@@ -196,6 +215,27 @@ func (client *shuffleMemcacheClient) Set(item *gomemcache.Item) error {
 }
 
 func (client *shuffleMemcacheClient) Add(item *gomemcache.Item) (bool, error) {
+	return client.add(item, false)
+}
+
+// claimRetryTime is how long Claim waits for memcached to come back.
+var claimRetryTime = 30 * time.Second
+
+// Claim is Add for locks. It retries while memcached is unavailable, as callers
+// drop the execution on an error. The value must be unique: an attempt may
+// have stored the key although its response got lost.
+func (client *shuffleMemcacheClient) Claim(item *gomemcache.Item) (bool, error) {
+	deadline := time.Now().Add(claimRetryTime)
+	for {
+		claimed, err := client.add(item, true)
+		if err == nil || errors.Is(err, gomemcache.ErrMalformedKey) || time.Now().After(deadline) {
+			return claimed, err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func (client *shuffleMemcacheClient) add(item *gomemcache.Item, uniqueValue bool) (bool, error) {
 	client.mutex.RLock()
 	serverCount := len(client.servers)
 	if serverCount == 0 {
@@ -220,6 +260,11 @@ func (client *shuffleMemcacheClient) Add(item *gomemcache.Item) (bool, error) {
 	for offset := 0; offset < serverCount; offset++ {
 		server := servers[(start+offset)%serverCount]
 		err := server.client.Add(item)
+		if err == gomemcache.ErrNotStored && uniqueValue {
+			if stored, getErr := server.client.Get(item.Key); getErr == nil && bytes.Equal(stored.Value, item.Value) {
+				err = nil
+			}
+		}
 		if err == nil {
 			// A recovered replica used by this claim must also participate in its release.
 			client.mutex.Lock()

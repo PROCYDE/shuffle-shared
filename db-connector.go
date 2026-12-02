@@ -378,9 +378,9 @@ func ClaimCacheKey(name string, expirationSeconds int32) (bool, error) {
 		return false, errors.New("SHUFFLE_MEMCACHED is required for atomic cache claims")
 	}
 
-	return mc.Add(&gomemcache.Item{
+	return mc.Claim(&gomemcache.Item{
 		Key:        name,
-		Value:      []byte("1"),
+		Value:      []byte(uuid.NewV4().String()),
 		Expiration: expirationSeconds,
 	})
 }
