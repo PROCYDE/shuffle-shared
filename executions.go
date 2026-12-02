@@ -1471,7 +1471,8 @@ func GetWorkflowExecution(ctx context.Context, id string, bypassCache ...bool) (
 	if project.CacheDb && !skipCache && workflowExecution.Authorization != "" {
 		if len(memcached) > 0 {
 			claimKey := cacheKey + "_update"
-			claimed, err := ClaimCacheKey(claimKey, 120)
+			// Only to fill the cache: do not wait for memcached.
+			claimed, err := claimCacheKey(claimKey, 120, 0)
 			if err != nil || !claimed {
 				return workflowExecution, getErr
 			}
