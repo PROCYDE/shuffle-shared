@@ -14054,8 +14054,20 @@ func DeleteWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	ctx := GetContext(request)
+	clearAppLists := func() {
+		DeleteCache(ctx, "workflowapps-sorted-100")
+		DeleteCache(ctx, "workflowapps-sorted-500")
+		DeleteCache(ctx, "workflowapps-sorted-1000")
+		DeleteCache(ctx, "all_apps")
+		DeleteCache(ctx, fmt.Sprintf("apps_%s", user.Id))
+		DeleteCache(ctx, fmt.Sprintf("apps_%s", user.ActiveOrg.Id))
+	}
+
 	app, err := GetApp(ctx, fileId, user, false)
 	if err != nil {
+		// The caller may have the app from a cached list that is out of date.
+		clearAppLists()
+
 		log.Printf("[WARNING] Error getting app %s: %s", app.Name, err)
 		resp.WriteHeader(401)
 		resp.Write([]byte(`{"success": false}`))
@@ -14148,6 +14160,10 @@ func DeleteWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 
 	err = DeleteKey(ctx, "workflowapp", app.ID)
 	if err != nil {
+		// The app may be gone nevertheless: a delete by query can fail after
+		// it deleted the document.
+		clearAppLists()
+
 		log.Printf("[WARNING] Failed deleting %s (%s) for by %s: %s", app.Name, app.ID, user.Username, err)
 		resp.WriteHeader(401)
 		resp.Write([]byte(fmt.Sprintf(`{"success": false"}`)))
@@ -33587,7 +33603,10 @@ func DecideExecution(ctx context.Context, workflowExecution WorkflowExecution, e
 
 		// FIXME
 		// Execute, as we don't really care if env is not set? IDK
-		if action.Environment != environment { //&& action.Environment != "" {
+		// A worker learns its environment with the first execution it gets. Until
+		// then it keeps the environment of the action, results of other workers'
+		// executions may already arrive.
+		if len(environment) > 0 && action.Environment != environment { //&& action.Environment != "" {
 			if strings.ToLower(action.Environment) == strings.ToLower(environment) {
 				// Fixing names
 				action.Environment = environment
